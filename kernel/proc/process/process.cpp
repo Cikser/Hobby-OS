@@ -65,7 +65,7 @@ Process::Process(PMT* pmt, uint64_t entry, Process* parent, FdTable* fdTable) :
         m_sid  = m_pid;
 
         m_fdTable = new FdTable();
-        TTYInode* terminal = new TTYInode();
+        TTYInode* terminal = TTYInode::instance();
         terminal->setForegroundPgid(m_pgid);
         m_fdTable->alloc(new File(terminal, nullptr, File::O_RDWR));
         m_fdTable->alloc(new File(terminal, nullptr, File::O_RDWR));
@@ -583,80 +583,7 @@ int Process::mprotect(uint64_t addr, uint64_t length, uint32_t prot) const {
 }
 
 char* Process::resolveRelative(const char* path) const {
-    char* temp = (char*)MemoryAllocator::kmalloc(PATH_MAX + 1);
-    if (!temp) return nullptr;
-
-    uint64_t len = 0;
-
-    if (path[0] == '/') {
-        temp[0] = '/';
-        temp[1] = '\0';
-        len = 1;
-    }
-    else {
-        uint64_t cwdLen = strlen(m_cwdPath);
-        if (cwdLen > PATH_MAX) {
-            MemoryAllocator::kfree(temp);
-            return nullptr;
-        }
-        memcpy(temp, m_cwdPath, cwdLen + 1);
-        len = cwdLen;
-    }
-
-    char* component = (char*)MemoryAllocator::kmalloc(PATH_MAX + 1);
-    if (!component) {
-        MemoryAllocator::kfree(temp);
-        return nullptr;
-    }
-
-    const char* p = (path[0] == '/') ? path + 1 : path;
-
-    while (*p != '\0') {
-        uint64_t cLen = 0;
-        while (*p != '\0' && *p != '/' && cLen < PATH_MAX)
-            component[cLen++] = *p++;
-        component[cLen] = '\0';
-        if (*p == '/') p++;
-        if (cLen == 0) continue;
-
-        if (strcmp(component, ".") == 0) {
-            continue;
-        }
-        if (strcmp(component, "..") == 0) {
-            if (len > 1) {
-                len--;
-                while (len > 0 && temp[len] != '/')
-                    len--;
-                if (len == 0) len = 1;
-                temp[len] = '\0';
-            }
-        }
-        else {
-            if ((len > 1 && temp[len-1] != '/') || (len == 1 && temp[0] != '/'))
-                temp[len++] = '/';
-
-            if (len + cLen <= PATH_MAX) {
-                memcpy(temp + len, component, cLen);
-                len += cLen;
-                temp[len] = '\0';
-            } else {
-                MemoryAllocator::kfree(component);
-                MemoryAllocator::kfree(temp);
-                return nullptr;
-            }
-        }
-    }
-
-    MemoryAllocator::kfree(component);
-
-    if (len == 0) {
-        temp[0] = '/';
-        temp[1] = '\0';
-    }
-
-    char* result = kstrdup(temp, PATH_MAX);
-    MemoryAllocator::kfree(temp);
-    return result;
+    return path_normalize(m_cwdPath ? m_cwdPath : "/", path);
 }
 
 char* Process::cwd() const {

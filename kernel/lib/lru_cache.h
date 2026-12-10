@@ -85,11 +85,11 @@ public:
 
         if (m_map.size() >= m_capacity) {
             CacheEntry entry = m_list.back();
+            m_map.erase(entry.key);
+            m_list.removeLast();
             if (m_onEvict) {
                 m_onEvict(entry.key, entry.value);
             }
-            m_map.erase(entry.key);
-            m_list.removeLast();
         }
 
         CacheEntry ce = CacheEntry{key, value};
@@ -114,11 +114,12 @@ public:
             ++nextIt;
 
             if (predicate(it->key, it->value)) {
-                if (m_onEvict) {
-                    m_onEvict(it->key, it->value);
-                }
-                m_map.erase(it->key);
+                CacheEntry entry = *it;
+                m_map.erase(entry.key);
                 m_list.remove(it);
+                if (m_onEvict) {
+                    m_onEvict(entry.key, entry.value);
+                }
             }
             it = nextIt;
         }

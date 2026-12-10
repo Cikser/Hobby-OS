@@ -1130,4 +1130,15 @@ static inline int ioctl_winsz(int fd, struct winsize* ws) {
     return ioctl(fd, TIOCGWINSZ, (unsigned long)ws);
 }
 
+#define SYS_RENAMEAT2 276
+
+static inline int renameat2(int olddirfd, const char* oldpath,
+                            int newdirfd, const char* newpath, unsigned int flags) {
+    return (int)_SC5(SYS_RENAMEAT2, olddirfd, oldpath, newdirfd, newpath, flags);
+}
+
+static inline int rename(const char* oldpath, const char* newpath) {
+    return renameat2(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
+}
+
 #endif

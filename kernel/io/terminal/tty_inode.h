@@ -10,6 +10,13 @@ public:
     TTYInode();
     ~TTYInode() override = default;
 
+    static TTYInode* instance() {
+        if (!s_instance) {
+            s_instance = new TTYInode();
+        }
+        return s_instance;
+    }
+
     int read(uint64_t offset, void* buf, uint64_t len) override;
     int write(uint64_t offset, const void* buf, uint64_t len) override;
     int readdir(uint32_t index, DirEntry* dir) override { return -1; }
@@ -39,6 +46,7 @@ private:
     void putc(char c);
 
     inline static KMemCache<TTYInode>* s_cache = nullptr;
+    inline static TTYInode* s_instance = nullptr;
 
     static constexpr size_t BUFFER_SIZE = 1024;
 

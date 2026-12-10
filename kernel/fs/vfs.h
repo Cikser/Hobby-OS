@@ -14,7 +14,7 @@ struct MountPoint {
 class VFS {
 public:
     static void init();
-    static int mount(char* path, VfsMount* fs);
+    static int mount(const char* path, VfsMount* fs);
     static File* open(const char* path, uint32_t flags);
     static int mkdir(const char* path);
     static int create(const char* path);

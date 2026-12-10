@@ -6,6 +6,7 @@
 #include "ext2/ext2.h"
 #include "../proc/process/process.h"
 #include "path_utils.h"
+#include "devfs/devfs.h"
 
 MountPoint* VFS::s_mounts = nullptr;
 VfsMount* VFS::s_rootFs = nullptr;
@@ -14,10 +15,19 @@ uint32_t VFS::s_nextMountId = 0;
 
 void VFS::init() {
     mount("/", new Ext2Mount());
+    
+    VfsInode* dev = resolvePath("/dev");
+    if (dev)
+        putInode(dev, dev->inodeNum());
+    else if (mkdir("/dev") != 0)
+        Console::kprintf("VFS: failed to create /dev\n");
+
+    if (mount("/dev", new DevFs()) != 0)
+        Console::kprintf("VFS: failed to mount devfs on /dev\n");
     Console::kprintf("VFS initialized\n");
 }
 
-int VFS::mount(char* path, VfsMount* fs) {
+int VFS::mount(const char* path, VfsMount* fs) {
     if (!path || path[0] != '/' || !fs) return -1;
     bool isRoot = (path[1] == '\0');
     if (isRoot == (s_mounts != nullptr)) return -1;
@@ -99,7 +109,7 @@ File* VFS::open(const char* path, uint32_t flags) {
         if (!(flags & File::O_CREAT)) return nullptr;
         char* absPath = nullptr;
         if (path[0] == '/') {
-            absPath = kstrdup(path, PATH_MAX);
+            absPath = path_normalize("/", path);
         } else {
             Process* running = PCB::runningProcess();
             if (!running) return nullptr;
@@ -129,7 +139,9 @@ File* VFS::open(const char* path, uint32_t flags) {
         PathCache::insert(absPath, num);
         MemoryAllocator::kfree(absPath);
 
-        return new File(cached, fs, flags);
+        File* file = new File(cached, fs, flags);
+        cached->onOpen(flags);
+        return file;
     }
     uint32_t accessMode = flags & 0x3;
     bool canWrite = (accessMode == File::O_WRONLY || accessMode == File::O_RDWR);
@@ -142,7 +154,9 @@ File* VFS::open(const char* path, uint32_t flags) {
         inode->truncate(0);
     }
 
-    return new File(inode, inode->mount(), flags);
+    File* file = new File(inode, inode->mount(), flags);
+    inode->onOpen(flags);
+    return file;
 }
 
 int VFS::mkdir(const char* path) {
@@ -331,7 +345,7 @@ VfsInode* VFS::resolvePath(const char* path, bool followFinal, int depth) {
     char* absolutePath = nullptr;
 
     if (path[0] == '/') {
-        absolutePath = kstrdup(path, PATH_MAX);
+        absolutePath = path_normalize("/", path);
     }
     else {
         Process* running = PCB::runningProcess();

@@ -3611,6 +3611,163 @@ static void test_access(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  95. devfs                                                           */
+/* ------------------------------------------------------------------ */
+
+#ifndef S_IFMT
+#define S_IFMT  0170000
+#define S_IFDIR 0040000
+#define S_IFCHR 0020000
+#endif
+#ifndef TIOCGPGRP
+#define TIOCGPGRP 0x540F
+#endif
+
+static void test_devfs(void) {
+    section("95. devfs (/dev mount)");
+
+    struct stat sr, sd, sn, sc, st, sp;
+    int r = stat("/", &sr);
+    check(r == 0, "stat / succeeds");
+    r = stat("/dev", &sd);
+    check(r == 0, "stat /dev succeeds");
+    r = stat("/dev/null", &sn);
+    check(r == 0, "stat /dev/null succeeds");
+
+    check(sd.st_dev != sr.st_dev, "/dev is on a different device than /");
+    check(sn.st_dev == sd.st_dev, "/dev/null is on the devfs device");
+    check((sd.st_mode & S_IFMT) == S_IFDIR, "/dev is a directory");
+    check((sn.st_mode & S_IFMT) == S_IFCHR, "/dev/null is a char device");
+    check(sn.st_rdev == ((1 << 8) | 3), "/dev/null rdev is 1:3");
+
+    int rc = stat("/dev/console", &sc);
+    int rt = stat("/dev/tty", &st);
+    check(rc == 0 && rt == 0, "stat /dev/console and /dev/tty succeed");
+    check(sd.st_ino != sn.st_ino && sd.st_ino != sc.st_ino && sd.st_ino != st.st_ino &&
+          sn.st_ino != sc.st_ino && sn.st_ino != st.st_ino && sc.st_ino != st.st_ino,
+          "st_ino unique within devfs");
+
+    r = stat("/dev/..", &sp);
+    check(r == 0 && sp.st_dev == sr.st_dev && sp.st_ino == sr.st_ino,
+          "/dev/.. resolves to / (crosses mount boundary)");
+
+    /* getdents64 over /dev */
+    int fd = open("/dev", O_RDONLY);
+    check(fd >= 0, "open /dev");
+    if (fd >= 0) {
+        char buf[1024];
+        ssize_t n = getdents64(fd, (struct linux_dirent64*)buf, sizeof(buf));
+        int count = 0, dot = 0, dotdot = 0, has_null = 0, has_console = 0, has_tty = 0;
+        int null_ino_ok = 0;
+        ssize_t pos = 0;
+        while (pos < n) {
+            struct linux_dirent64* d = (struct linux_dirent64*)(buf + pos);
+            if (d->d_reclen == 0) break;
+            if (strcmp(d->d_name, ".") == 0) dot = 1;
+            else if (strcmp(d->d_name, "..") == 0) dotdot = 1;
+            else if (strcmp(d->d_name, "null") == 0) {
+                has_null = 1;
+                null_ino_ok = (d->d_ino == sn.st_ino);
+            }
+            else if (strcmp(d->d_name, "console") == 0) has_console = 1;
+            else if (strcmp(d->d_name, "tty") == 0) has_tty = 1;
+            count++;
+            pos += d->d_reclen;
+        }
+        printf("    /dev entries: %d\n", count);
+        check(count == 5, "getdents64 /dev returns 5 entries");
+        check(dot && dotdot, "/dev contains . and ..");
+        check(has_null && has_console && has_tty, "/dev contains null, console, tty");
+        check(null_ino_ok, "d_ino of null matches stat st_ino");
+
+        n = getdents64(fd, (struct linux_dirent64*)buf, sizeof(buf));
+        check(n == 0, "second getdents64 on /dev returns EOF");
+        close(fd);
+    }
+
+    /* /dev/null I/O */
+    fd = open("/dev/null", O_RDWR);
+    check(fd >= 0, "open /dev/null O_RDWR");
+    if (fd >= 0) {
+        check(write(fd, "discard me", 10) == 10, "write to /dev/null returns full length");
+        char c = 'x';
+        check(read(fd, &c, 1) == 0, "read from /dev/null returns EOF");
+        struct stat sf;
+        check(fstat(fd, &sf) == 0 && sf.st_ino == sn.st_ino && sf.st_dev == sn.st_dev,
+              "fstat on /dev/null fd matches stat");
+        close(fd);
+    }
+
+    fd = open("/dev/null", O_WRONLY | O_TRUNC);
+    check(fd >= 0, "open /dev/null with O_TRUNC succeeds");
+    if (fd >= 0) close(fd);
+
+    int ok = 1;
+    for (int i = 0; i < 64; i++) {
+        int f = open("/dev/null", O_RDONLY);
+        if (f < 0) { ok = 0; break; }
+        int f2 = dup(f);
+        if (f2 < 0) { ok = 0; close(f); break; }
+        close(f);
+        close(f2);
+    }
+    check(ok, "64x open/dup/close of /dev/null (cache refcount)");
+
+    /* /dev/tty shares the console TTY with stdin */
+    fd = open("/dev/tty", O_RDWR);
+    check(fd >= 0, "open /dev/tty");
+    if (fd >= 0) {
+        struct winsize {
+            unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel;
+        } ws;
+        r = ioctl(fd, TIOCGWINSZ, (unsigned long)&ws);
+        check(r == 0 && ws.ws_col > 0, "ioctl TIOCGWINSZ through /dev/tty");
+
+        int pg_stdin = -1, pg_tty = -2;
+        ioctl(STDIN_FILENO, TIOCGPGRP, (unsigned long)&pg_stdin);
+        ioctl(fd, TIOCGPGRP, (unsigned long)&pg_tty);
+        check(pg_stdin == pg_tty, "/dev/tty and stdin share foreground pgid");
+        close(fd);
+    }
+
+    fd = open("/dev/null", O_RDONLY);
+    if (fd >= 0) {
+        struct winsize {
+            unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel;
+        } ws;
+        check(ioctl(fd, TIOCGWINSZ, (unsigned long)&ws) < 0, "ioctl TIOCGWINSZ on /dev/null fails");
+        close(fd);
+    }
+
+    /* cwd across the mount boundary */
+    char cwd[64];
+    check(chdir("/dev") == 0, "chdir /dev");
+    check(getcwd(cwd, sizeof(cwd)) == 0 && strcmp(cwd, "/dev") == 0, "getcwd is /dev");
+    fd = open("null", O_RDONLY);
+    check(fd >= 0, "relative open of null inside /dev");
+    if (fd >= 0) close(fd);
+    check(chdir("..") == 0, "chdir .. from /dev");
+    check(getcwd(cwd, sizeof(cwd)) == 0 && strcmp(cwd, "/") == 0, "getcwd is / again");
+    r = stat("readme.txt", &sp);
+    check(r == 0 && sp.st_dev == sr.st_dev, "relative lookup after chdir .. hits root fs");
+
+    /* devfs is read-only, /dev is busy */
+    unlink("/devnull_moved");
+    fd = open("/dev/newfile", O_RDWR | O_CREAT);
+    check(fd < 0, "O_CREAT inside /dev fails");
+    if (fd >= 0) close(fd);
+    check(mkdir("/dev/sub", 0755) < 0, "mkdir inside /dev fails");
+    check(unlink("/dev/null") < 0, "unlink /dev/null fails");
+    check(rename("/dev/null", "/devnull_moved") < 0, "rename across mounts fails");
+    check(rename("/dev/null", "/dev/zero") < 0, "rename inside devfs fails");
+    r = rmdir("/dev");
+    check(r == -16, "rmdir /dev returns EBUSY");
+    check(rename("/dev", "/dev_moved") < 0, "rename of mount point fails");
+    check(stat("/dev/null", &sn) == 0, "/dev/null still present after failed mutations");
+    check(stat("/devnull_moved", &sp) < 0, "nothing leaked onto root fs");
+}
+
+/* ------------------------------------------------------------------ */
 /*  main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -3726,6 +3883,7 @@ void _start() {
     test_sigstop_sigcont();
     test_symlink();
     test_access();
+    test_devfs();
 
     print_summary();
     exit(0);

@@ -9,11 +9,12 @@ File::File(const File& other, bool copyOffset)
       m_flags(other.m_flags),
       m_offset(copyOffset ? other.m_offset : 0)
 {
-    if (m_inode && m_inode->inodeNum() != 0)
-        InodeCache::acquire(m_mount, m_inode->inodeNum());
-    else if (m_inode) {
-        m_inode->onOpen(m_flags);
-    }
+    if (!m_inode) return;
+
+    uint32_t num = m_inode->inodeNum();
+    if (num != 0)
+        InodeCache::acquire(m_mount, num);
+    m_inode->onOpen(m_flags);
 }
 
 int File::read(void* buf, uint64_t len) {
@@ -73,18 +74,19 @@ uint64_t File::tell() const {
 void File::close() {
     if (!m_inode) return;
 
-    uint32_t num = m_inode->inodeNum();
-    if (num != 0) {
-        InodeCache::release(m_mount, num);
-    }
-    else if (m_mount) {
-        m_mount->putInode(m_inode);
-    }
-    else {
-        m_inode->onClose(m_flags);
-    }
+    VfsInode* inode = m_inode;
+    VfsMount* mount = m_mount;
+    uint32_t num = inode->inodeNum();
     m_inode = nullptr;
     m_mount = nullptr;
+    inode->onClose(m_flags);
+
+    if (num != 0) {
+        InodeCache::release(mount, num);
+    }
+    else if (mount) {
+        mount->putInode(inode);
+    }
 }
 
 int File::fstat(InodeStat* st) const {

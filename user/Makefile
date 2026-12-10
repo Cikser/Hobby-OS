@@ -15,13 +15,13 @@ init.elf: init.c init.ld syscall.h
 	$(CC) $(CFLAGS) -c init.c -o init.o
 	$(LD) -T init.ld -o init.elf init.o
 
-hello_musl.elf: hello_musl.c
+musl.elf: musl.c
 	@if [ ! -x "$(MUSL_CC)" ]; then \
 		echo "musl toolchain not found at $(MUSL_CC)"; \
 		echo "run: ./scripts/install_musl.sh"; \
 		exit 1; \
 	fi
-	$(MUSL_CC) $(MUSL_FLAGS) -o hello_musl.elf hello_musl.c
+	$(MUSL_CC) $(MUSL_FLAGS) -o musl.elf musl.c
 
 shell.elf: ../shell/shell
 	@cp ../shell/shell shell.elf

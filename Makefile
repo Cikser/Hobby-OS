@@ -58,7 +58,7 @@ disasm: $(TARGET)
 	@$(OBJDUMP) -d $< > $(DISASM_FILE)
 
 BUSYBOX_CMDS := ls cat echo mkdir rm rmdir touch pwd true false cp mv stat chmod kill sleep time grep head tail wc sort uniq tr cut cmp ln readlink tee xargs find sed awk diff nl dirname basename env printenv timeout nohup tar gzip gunzip printf ps top free uptime pgrep pkill pidof killall pstree
-$(DISK_IMG): user/init.elf user/hello_musl.elf user/shell.elf
+$(DISK_IMG): user/init.elf user/musl.elf user/shell.elf
 	@echo "Creating disk image: $(DISK_IMG) ($(DISK_SIZE_MB) MB)"
 	@rm -rf $(BUILD_DIR)/kfs_root
 	@mkdir -p $(BUILD_DIR)/kfs_root/subdir
@@ -68,7 +68,7 @@ $(DISK_IMG): user/init.elf user/hello_musl.elf user/shell.elf
 	@printf "%s\n" "nested file"  > $(BUILD_DIR)/kfs_root/subdir/nested.txt
 	@python3 -c "print('x' * 5000, end='')" > $(BUILD_DIR)/kfs_root/large.txt
 	@cp user/init.elf $(BUILD_DIR)/kfs_root/bin/init
-	@cp user/hello_musl.elf $(BUILD_DIR)/kfs_root/bin/hello_musl
+	@cp user/musl.elf $(BUILD_DIR)/kfs_root/bin/musl
 	@cp user/shell.elf $(BUILD_DIR)/kfs_root/bin/sh
 	@# Pravljenje busybox i applet symlink-ova ka /bin/sh
 	@ln -s sh $(BUILD_DIR)/kfs_root/bin/busybox
@@ -85,8 +85,8 @@ user/shell.elf:
 user/init.elf:
 	@$(MAKE) -C user init.elf
 
-user/hello_musl.elf:
-	@$(MAKE) -C user hello_musl.elf
+user/musl.elf:
+	@$(MAKE) -C user musl.elf
 
 disk-img: $(DISK_IMG)
 

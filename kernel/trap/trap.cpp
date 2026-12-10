@@ -41,10 +41,6 @@ void TrapHandler::init() {
     RiscV::ms_sie(RiscV::SIE_SSIE);
 }
 
-// A fault taken in user mode must never take the kernel down: report it and
-// deliver SIGSEGV/SIGBUS/SIGILL to the faulting process. A handler installed by the
-// process runs via the normal signalDispatch() at the end of handleTrap(); if the
-// signal is ignored/blocked (which would re-fault forever) the default action is forced.
 void TrapHandler::userFault(TrapFrame* tf, uint64_t scause, uint64_t sepc, uint64_t stval) {
     int signum = SIGSEGV;
     switch (scause) {

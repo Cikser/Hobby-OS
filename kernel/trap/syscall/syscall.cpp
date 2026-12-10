@@ -255,9 +255,11 @@ uint64_t SyscallHandler::sys_clone(TrapFrame* tf) {
         int* clearTid = (flags & CLONE_CHILD_CLEARTID) ? childTid : nullptr;
 
         uint64_t entry = tf->sepc;
+        int* setParentTid = (flags & CLONE_PARENT_SETTID) ? parentTid : nullptr;
+        int* setChildTid  = (flags & CLONE_CHILD_SETTID)  ? childTid  : nullptr;
 
         Thread* t = proc->cloneThread(entry, childStack, tls,
-                                       parentTid, childTid, clearTid);
+                                       setParentTid, setChildTid, clearTid);
         if (!t) return (uint64_t)-1;
         memcpy(t->m_trapFrame, tf, sizeof(TrapFrame));
         t->m_trapFrame->sepc = entry;

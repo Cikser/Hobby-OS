@@ -14,7 +14,7 @@ struct Elf64Header {
     uint64_t e_entry;
     uint64_t e_phoff;
     uint64_t e_shoff;
-    uint64_t e_flags;
+    uint32_t e_flags;
     uint16_t e_ehsize;
     uint16_t e_phentsize;
     uint16_t e_phnum;

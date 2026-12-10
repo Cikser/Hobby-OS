@@ -23,6 +23,8 @@ public:
     int truncate(uint64_t size) override { return -1; }
     void onOpen(uint32_t flags) override;
     void onClose(uint32_t flags) override;
+    bool canRead() override;
+    bool canWrite() override;
 
     void* operator new(size_t size) {
         if (!s_cache) {

@@ -5,6 +5,11 @@
 #include "../../hw/memlayout.h"
 #include "../../hw/riscv.h"
 #include "../../proc/process/process.h"
+#include "../../proc/signal/signal.h"
+
+static bool isTrampolinePage(uint64_t pa) {
+    return pa == MemoryLayout::v2p((uint64_t)signal_trampoline);
+}
 
 alignas(4096) uint64_t VM::s_bootPmt[PMT::PMT_SIZE];
 
@@ -64,6 +69,7 @@ void VM::destroyPMT(const PMT* pmt) {
             for (auto l0pte : l0->m_entries) {
                 if (!PMT::pteValid(l0pte)) continue;
                 uint64_t pa = PMT::pte2pa(l0pte);
+                if (isTrampolinePage(pa)) continue;
                 if (PageRefCount::decRef(pa))
                     MemoryAllocator::kfreePage((void*)MemoryLayout::p2v(pa));
             }
@@ -118,7 +124,8 @@ bool VM::copyPMT(PMT* dst, PMT* src, const Mmap* skipMmap) {
                 else {
                     l0dst->m_entries[k] = srcPte;
                 }
-                PageRefCount::incRef(pa);
+                if (!isTrampolinePage(pa))
+                    PageRefCount::incRef(pa);
                 l0_has_entry = true;
             }
 
@@ -155,6 +162,7 @@ void VM::clearUserPages(PMT* pmt) {
             for (auto l0pte : l0->m_entries) {
                 if (!PMT::pteValid(l0pte)) continue;
                 uint64_t pa = PMT::pte2pa(l0pte);
+                if (isTrampolinePage(pa)) continue;
                 if (PageRefCount::decRef(pa))
                     MemoryAllocator::kfreePage((void*)MemoryLayout::p2v(pa));
             }

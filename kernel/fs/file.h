@@ -35,6 +35,13 @@ public:
     static constexpr uint32_t O_CREAT = 0x40;
     static constexpr uint32_t O_TRUNC = 0x200;
     static constexpr uint32_t O_APPEND = 0x400;
+    static constexpr uint32_t O_NONBLOCK = 0x800;
+    static constexpr uint32_t O_CLOEXEC = 0x80000;
+
+    void setStatusFlags(uint32_t flags) {
+        constexpr uint32_t mutableMask = O_APPEND | O_NONBLOCK;
+        m_flags = (m_flags & ~mutableMask) | (flags & mutableMask);
+    }
 
     static constexpr uint32_t SEEK_SET = 0x0;
     static constexpr uint32_t SEEK_CUR = 0x1;

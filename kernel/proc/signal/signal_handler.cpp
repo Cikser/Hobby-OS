@@ -32,8 +32,10 @@ void SignalHandler::send(int signum) {
 
     m_lock.acquire();
 
-    if (!sigUnblockable(signum) &&
-        m_actions[signum].sa_handler == SIG_IGN) {
+    uint64_t h = m_actions[signum].sa_handler;
+    bool ignored = h == SIG_IGN ||
+                   (h == SIG_DFL && sigDefaultAction(signum) == SigDefaultAction::IGN);
+    if (!sigUnblockable(signum) && ignored) {
         m_lock.release();
         return;
     }

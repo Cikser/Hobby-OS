@@ -163,15 +163,35 @@ int Mmap::unmap(uint64_t addr, uint64_t length) {
     return 0;
 }
 
-int Mmap::protect(uint64_t addr, uint64_t length, uint32_t prot) const {
+void Mmap::splitAt(uint64_t va) {
+    for (MmapRegion* r = m_head; r; r = r->next) {
+        if (va <= r->vaStart || va >= r->vaEnd) continue;
+        auto* right = new MmapRegion();
+        *right = *r;
+        right->vaStart = va;
+        right->fileOffset = r->fileOffset + (va - r->vaStart);
+        if (right->sharedRef) right->sharedRef->refCount++;
+        r->vaEnd = va;
+        r->next = right;
+        return;
+    }
+}
+
+int Mmap::protect(uint64_t addr, uint64_t length, uint32_t prot) {
     if (addr % PAGE_SIZE != 0) return -1;
     if (length == 0) return -1;
 
     uint64_t pages = MemoryLayout::pageRoundUp(length) / PAGE_SIZE;
     uint64_t end = addr + pages * PAGE_SIZE;
 
-    uint64_t pteFlags = protToPte(prot);
+    splitAt(addr);
+    splitAt(end);
+    for (MmapRegion* r = m_head; r; r = r->next) {
+        if (r->vaStart >= addr && r->vaEnd <= end)
+            r->prot = prot;
+    }
 
+    uint64_t pteFlags = protToPte(prot);
     for (uint64_t va = addr; va < end; va += PAGE_SIZE) {
         uint64_t pa = m_pmt->translate(va);
         if (!pa) continue;
@@ -374,6 +394,7 @@ bool Mmap::checkOperation(uint64_t va_start, uint64_t va_end, uint32_t op) const
         MmapRegion* desc = find(va_start);
         if (!desc) return false;
         if (!(desc->prot & op)) return false;
+        if ((desc->prot & op) != op) return false;
         va_start = desc->vaEnd;
     }
     return true;

@@ -26,6 +26,12 @@ private:
 
     static void accountTick(bool fromUser);
 
+    static void userFault(TrapFrame* tf, uint64_t scause, uint64_t sepc, uint64_t stval);
+
+    static constexpr uint64_t MISALIGNED_INSTRUCTION = 0x0;
+    static constexpr uint64_t ILLEGAL_INSTRUCTION = 0x2;
+    static constexpr uint64_t MISALIGNED_LOAD = 0x4;
+    static constexpr uint64_t MISALIGNED_STORE = 0x6;
     static constexpr uint64_t SYSCALL = 0x8;
     static constexpr uint64_t PF_INSTRUCTION = 0xC;
     static constexpr uint64_t PF_LOAD = 0xD;

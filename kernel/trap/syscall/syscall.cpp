@@ -413,7 +413,7 @@ uint64_t SyscallHandler::sys_getcwd(TrapFrame* tf) {
     uint64_t needed = strlen(kbuf) + 1;
     if (needed > size) {
         MemoryAllocator::kfree(kbuf);
-        return (uint64_t)-1;
+        return (uint64_t)-34;
     }
 
     RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
@@ -421,7 +421,7 @@ uint64_t SyscallHandler::sys_getcwd(TrapFrame* tf) {
     RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
 
     MemoryAllocator::kfree(kbuf);
-    return 0;
+    return needed;
 }
 
 uint64_t SyscallHandler::sys_chdir(TrapFrame* tf) {
@@ -942,7 +942,8 @@ uint64_t SyscallHandler::sys_fcntl(TrapFrame* tf) {
         case F_GETFL:
             return (uint64_t)file->flags();
 
-        case F_SETFL:
+        case F_SETFL: 
+            file->setStatusFlags((uint32_t)arg);
             return 0;
 
         case F_DUPFD:
@@ -1188,34 +1189,46 @@ uint64_t SyscallHandler::sys_tgkill(TrapFrame* tf) {
     return (uint64_t)proc->kill(signum);
 }
 
+struct UserSigaction {          // Linux riscv64 layout, no sa_restorer
+    uint64_t sa_handler;
+    uint64_t sa_flags;
+    uint64_t sa_mask;
+};
+
 uint64_t SyscallHandler::sys_rt_sigaction(TrapFrame* tf) {
     auto signum = (int)(int64_t)tf->a0;
-    auto actPtr = (SignalAction*)tf->a1;
-    auto oldPtr = (SignalAction*)tf->a2;
+    auto actPtr = (UserSigaction*)tf->a1;
+    auto oldPtr = (UserSigaction*)tf->a2;
 
     Process* proc = PCB::runningProcess();
     if (!proc) return (uint64_t)-1;
 
-    SignalAction kact, kold;
+    SignalAction kact{}, kold{};
 
     if (actPtr) {
-        if (!proc->checkOperation((uint64_t)actPtr, sizeof(SignalAction), SegmentDesc::SEG_R))
+        if (!proc->checkOperation((uint64_t)actPtr, sizeof(UserSigaction), SegmentDesc::SEG_R))
             return (uint64_t)-14;
+        UserSigaction u;
         RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
-        memcpy(&kact, actPtr, sizeof(SignalAction));
+        memcpy(&u, actPtr, sizeof(u));
         RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+        kact.sa_handler  = u.sa_handler;
+        kact.sa_flags    = u.sa_flags;
+        kact.sa_restorer = 0;
+        kact.sa_mask     = u.sa_mask;
     }
 
     int ret = proc->sigaction(signum,
-                              actPtr  ? &kact : nullptr,
-                              oldPtr  ? &kold : nullptr);
+                              actPtr ? &kact : nullptr,
+                              oldPtr ? &kold : nullptr);
     if (ret != 0) return (uint64_t)(int64_t)ret;
 
     if (oldPtr) {
-        if (!proc->checkOperation((uint64_t)oldPtr, sizeof(SignalAction), SegmentDesc::SEG_W))
+        if (!proc->checkOperation((uint64_t)oldPtr, sizeof(UserSigaction), SegmentDesc::SEG_W))
             return (uint64_t)-14;
+        UserSigaction u = { kold.sa_handler, kold.sa_flags, kold.sa_mask };
         RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
-        memcpy(oldPtr, &kold, sizeof(SignalAction));
+        memcpy(oldPtr, &u, sizeof(u));
         RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
     }
     return 0;
@@ -1313,9 +1326,7 @@ uint64_t SyscallHandler::sys_rt_sigpending(TrapFrame* tf) {
 
     uint64_t pending = 0;
     if (proc->m_signalHandler)
-        pending = proc->m_signalHandler->hasPending(proc->m_sigMask)
-                      ? proc->m_sigMask
-                      : 0;
+        pending = proc->m_signalHandler->pending() & PCB::running()->m_sigMask;
 
     RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
     *setPtr = pending;
@@ -1515,7 +1526,7 @@ uint64_t SyscallHandler::sys_statx(TrapFrame* tf) {
         uint32_t stx_uid;
         uint32_t stx_gid;
         uint16_t stx_mode;
-        uint16_t _pad1[3];
+        uint16_t _spare0;
         uint64_t stx_ino;
         uint64_t stx_size;
         uint64_t stx_blocks;
@@ -1595,6 +1606,11 @@ uint64_t SyscallHandler::sys_statx(TrapFrame* tf) {
 
 uint64_t SyscallHandler::sys_pipe2(TrapFrame* tf) {
     auto* fds = (int*)tf->a0;
+    auto flags = (uint32_t)tf->a1;
+
+    if (flags & ~(File::O_NONBLOCK | File::O_CLOEXEC))
+        return (uint64_t)-22; // EINVAL
+    uint32_t extra = flags & File::O_NONBLOCK;
 
     Process* proc = PCB::runningProcess();
     if (!proc) return (uint64_t)-1;
@@ -1605,8 +1621,8 @@ uint64_t SyscallHandler::sys_pipe2(TrapFrame* tf) {
     auto* pipeInode = new PipeInode();
     if (!pipeInode) return (uint64_t)-12; // ENOMEM
 
-    auto* readFile  = new File(pipeInode, nullptr, File::O_RDONLY);
-    auto* writeFile = new File(pipeInode, nullptr, File::O_WRONLY);
+    auto* readFile  = new File(pipeInode, nullptr, File::O_RDONLY | extra);
+    auto* writeFile = new File(pipeInode, nullptr, File::O_WRONLY | extra);
 
     int rfd = proc->m_fdTable->alloc(readFile);
     if (rfd < 0) {

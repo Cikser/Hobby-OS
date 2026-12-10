@@ -25,6 +25,9 @@ int File::read(void* buf, uint64_t len) {
 
     if (!m_inode) return -1;
 
+    if ((m_flags & O_NONBLOCK) && !m_inode->canRead())
+        return -11; // EAGAIN
+
     int n = m_inode->read(m_offset, buf, len);
     if (n == -1) return -1;
     m_offset += n;
@@ -38,6 +41,9 @@ int File::write(const void* buf, uint64_t len) {
     }
 
     if (!m_inode) return -1;
+
+    if ((m_flags & O_NONBLOCK) && !m_inode->canWrite())
+        return -11; // EAGAIN
 
     int n = m_inode->write(m_flags & O_APPEND ? (uint64_t)-1 : m_offset, buf, len);
     if (n > 0) m_offset += n;

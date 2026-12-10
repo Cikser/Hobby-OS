@@ -62,7 +62,7 @@ public:
                  uint32_t flags, int fd, uint64_t offset);
 
     int unmap(uint64_t addr, uint64_t length);
-    int protect(uint64_t addr, uint64_t length, uint32_t prot) const;
+    int protect(uint64_t addr, uint64_t length, uint32_t prot);
 
     Mmap* clone(PMT* newPmt, SegmentTable* newSegTable) const;
     MmapRegion* find(uint64_t va) const;
@@ -88,6 +88,7 @@ private:
     int fillFromFile(uint64_t vaStart, uint64_t pages,
                      int fd, uint64_t offset, uint64_t fileLen) const;
     void unmapPhysicalShared(uint64_t vaStart, uint64_t vaEnd) const;
+    void splitAt(uint64_t va);
 
     PMT* m_pmt;
     SegmentTable* m_segTable;

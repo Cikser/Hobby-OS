@@ -340,6 +340,11 @@ int Process::exec(const char* elfPath, char* argv[], char* envp[]) {
             USER_STACK_SIZE / MemoryLayout::PAGE_SIZE,
             PMT::PAGE_USER
         );
+    m_pmt->mapPage(
+        USER_TRAMPOLINE_ADDR,
+        MemoryLayout::v2p((uint64_t)signal_trampoline),
+        PMT::PAGE_X | PMT::PAGE_R | PMT::PAGE_U | PMT::PAGE_V
+    );
 
     uint8_t randomBytes[16] = {0};
     uint64_t initialSp = setupInitialStack(elfPath, *info, randomBytes, argv, envp);
@@ -474,12 +479,11 @@ void Process::exit(int exitCode) {
         m_waitSem.signal();
     }
 
+    m_state = ProcState::ZOMBIE;
     if (m_parent) {
         m_parent->m_selfSem.signal();
-    }
-    if (m_parent)
         m_parent->kill(SIGCHLD);
-    m_state = ProcState::ZOMBIE;
+    }
     clear();
     PCBGarbage::put(this);
     m_lock.release();
@@ -492,74 +496,51 @@ void Process::exitViaSignal(int signum) {
 }
 
 pid_t Process::wait(pid_t pid, int* status, int options) {
-    m_lock.acquire();
-    if (!m_firstChild) {
-        m_lock.release();
-        return -1;
-    }
-
-    if (pid != -1) {
-        bool found = false;
-        for (Process* c = m_firstChild; c; c = c->m_nextSibling) {
-            if (c->m_pid == pid) { found = true; break; }
-        }
-        if (!found) {
-            m_lock.release();
-            return -1;
-        }
-    }
-    m_lock.release();
-
-    if (options & WNOHANG) {
+    for (;;) {
         m_lock.acquire();
-        bool hasZombie = false;
-        for (Process* c = m_firstChild; c; c = c->m_nextSibling) {
-            if (c->m_state == ProcState::ZOMBIE &&
-                (pid == -1 || c->m_pid == pid)) {
-                hasZombie = true;
+        bool haveChild = false;
+        Process* zombie = nullptr;
+        Process* zprev = nullptr;
+        Process* prev = nullptr;
+        for (Process* c = m_firstChild; c; prev = c, c = c->m_nextSibling) {
+            if (pid != -1 && c->m_pid != pid) continue;
+            haveChild = true;
+            if (c->m_state == ProcState::ZOMBIE) {
+                zombie = c;
+                zprev = prev;
                 break;
             }
         }
-        m_lock.release();
-        if (!hasZombie) return 0;
-    }
 
-    m_selfSem.wait();
-
-    m_lock.acquire();
-    Process* zombie = nullptr;
-    Process* prev = nullptr;
-    for (Process* c = m_firstChild; c; c = c->m_nextSibling) {
-        if (c->m_state == ProcState::ZOMBIE &&
-            (pid == -1 || c->m_pid == pid)) {
-            zombie = c;
-            break;
+        if (!haveChild) {
+            m_lock.release();
+            return -10; // ECHILD
         }
-        prev = c;
-    }
 
-    if (!zombie) {
+        if (zombie) {
+            if (zprev) zprev->m_nextSibling = zombie->m_nextSibling;
+            else m_firstChild = zombie->m_nextSibling;
+            zombie->m_nextSibling = nullptr;
+            m_lock.release();
+
+            pid_t retPid = zombie->m_pid;
+            if (status) {
+                if (zombie->m_termSignal != 0)
+                    *status = zombie->m_termSignal & 0x7f;
+                else
+                    *status = (zombie->m_exitCode & 0xff) << 8;
+            }
+            zombie->m_reaped = true;
+            return retPid;
+        }
         m_lock.release();
-        return -1;
+
+        if (options & WNOHANG) return 0;
+        if (m_signalHandler && m_signalHandler->hasPending(PCB::running()->m_sigMask))
+            return -4; // EINTR
+
+        m_selfSem.wait();
     }
-
-    if (prev)
-        prev->m_nextSibling = zombie->m_nextSibling;
-    else
-        m_firstChild = zombie->m_nextSibling;
-
-    m_lock.release();
-
-    pid_t retPid = zombie->m_pid;
-    if (status) {
-        if (zombie->m_termSignal != 0)
-            *status = zombie->m_termSignal & 0x7f;
-        else
-            *status = (zombie->m_exitCode & 0xff) << 8;
-    }
-
-    zombie->m_reaped = true;
-    return retPid;
 }
 
 uint64_t Process::mmap(uint64_t addr, uint64_t length,
@@ -745,22 +726,23 @@ int Process::sigaction(int signum, const SignalAction* act, SignalAction* oldact
 }
 
 int Process::sigprocmask(int how, const uint64_t* set, uint64_t* oldset) {
-    if (oldset) *oldset = m_sigMask;
+    PCB* self = PCB::running();
+    if (oldset) *oldset = self->m_sigMask;
     if (!set)   return 0;
 
     constexpr int SIG_BLOCK = 0;
     constexpr int SIG_UNBLOCK = 1;
     constexpr int SIG_SETMASK = 2;
 
-    uint64_t newMask = m_sigMask;
+    uint64_t newMask = self->m_sigMask;
     switch (how) {
     case SIG_BLOCK: newMask |= *set; break;
     case SIG_UNBLOCK: newMask &= ~(*set); break;
     case SIG_SETMASK: newMask  = *set; break;
-    default: return -1;
+    default: return -22; // EINVAL
     }
     newMask &= ~(sigBit(SIGKILL) | sigBit(SIGSTOP));
-    m_sigMask = newMask;
+    self->m_sigMask = newMask;
     return 0;
 }
 

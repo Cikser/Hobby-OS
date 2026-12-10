@@ -53,6 +53,8 @@ public:
     virtual bool isSymlink() { return false; }
     virtual int readlink(char* buf, uint64_t bufsize) { return -1; }
     virtual VfsMount* mount() const { return nullptr; }
+    virtual bool canRead() { return true; }
+    virtual bool canWrite() { return true; }
 };
 
 class VfsMount {

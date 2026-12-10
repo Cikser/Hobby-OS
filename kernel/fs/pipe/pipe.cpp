@@ -103,3 +103,17 @@ void PipeInode::onClose(uint32_t flags) {
 
     if (shouldDelete) delete this;
 }
+
+bool PipeInode::canRead() {
+    m_lock.acquire();
+    bool ok = m_count > 0 || m_writers == 0;
+    m_lock.release();
+    return ok;
+}
+
+bool PipeInode::canWrite() {
+    m_lock.acquire();
+    bool ok = m_count < PIPE_BUF_SIZE || m_readers == 0;
+    m_lock.release();
+    return ok;
+}

@@ -73,6 +73,7 @@ protected:
     friend class Semaphore;
     friend class FutexQueue;
     friend class Futex;
+    friend class Process;
 
     static constexpr time_t DEFAULT_TIME_SLICE = 2;
 

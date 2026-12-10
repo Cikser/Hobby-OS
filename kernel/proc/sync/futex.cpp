@@ -128,7 +128,7 @@ int64_t Futex::syscall(uint32_t* uaddr, int op, uint32_t val, time_t timeout) {
     uint64_t physKey = toPhysKey(uaddr);
     if (!physKey) return FUTEX_EINVAL;
 
-    switch (op) {
+    switch (op & ~(128 | 256)) {
     case FUTEX_WAIT:
         return wait(physKey, uaddr, val, timeout);
 

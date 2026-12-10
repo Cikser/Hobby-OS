@@ -26,6 +26,13 @@ public:
         return last;
     }
 
+    uint64_t pending() const {
+        m_lock.acquire();
+        uint64_t p = m_pending;
+        m_lock.release();
+        return p;
+    }
+
     SignalHandler* clone() const;
     void send(int signum);
     bool hasPending(uint64_t threadMask) const;

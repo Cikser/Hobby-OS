@@ -27,7 +27,7 @@ private:
 
     enum opType {READ = 0, WRITE = 1};
 
-    static void sendRequest(uint64_t sector, void* buf, opType op);
+    static void sendRequest(uint64_t sector, void* buf, opType op, bool force = false);
 
     static uint16_t m_usedIdx;
     static VirtqAvail* m_avail;

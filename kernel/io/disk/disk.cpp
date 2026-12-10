@@ -109,7 +109,7 @@ void Disk::freeSlot(int slot) {
     m_allocSem->signal();
 }
 
-void Disk::sendRequest(uint64_t sector, void* buf, opType op) {
+void Disk::sendRequest(uint64_t sector, void* buf, opType op, bool force) {
     for (int i = 0; i < QUEUE_SIZE / 3; i++) {
         if (m_free[i] && m_slotSector[i] == sector) {
             m_coalesceSem[i]->wait();
@@ -160,7 +160,9 @@ void Disk::sendRequest(uint64_t sector, void* buf, opType op) {
     if (m_status[slot] != 0)
         Console::panic("Disk::sendRequest(): request failed");
 
-    BlockCache::insert(sector, buf);
+    if (!force) {
+        BlockCache::insert(sector, buf);
+    }
     freeSlot(slot);
 
     while (m_coalesceSem[slot]->waiting())
@@ -205,5 +207,5 @@ void Disk::write(uint64_t sector, void* buf, bool force) {
             return;
         }
     }
-    sendRequest(sector, buf, WRITE);
+    sendRequest(sector, buf, WRITE, force);
 }

@@ -3,6 +3,8 @@
 
 #include "../types.h"
 
+class VfsMount;
+
 struct DirEntry {
     char name[256];
     uint32_t inodeNum;
@@ -50,6 +52,7 @@ public:
     virtual int ioctl(uint64_t req, void* argp) { return -1; }
     virtual bool isSymlink() { return false; }
     virtual int readlink(char* buf, uint64_t bufsize) { return -1; }
+    virtual VfsMount* mount() const { return nullptr; }
 };
 
 class VfsMount {
@@ -63,6 +66,12 @@ public:
     virtual int unlink(VfsInode* parent, const char* path) = 0;
     virtual VfsInode* symlink(VfsInode* parent, const char* name, const char* target) = 0;
     virtual int rename(VfsInode* oldParent, const char* oldName, VfsInode* newParent, const char* newName) = 0;
+    virtual uint32_t rootIno() const = 0;
+    uint32_t id() const { return m_id; }
+
+private:
+    friend class VFS;
+    uint32_t m_id = 0;
 };
 
 #endif

@@ -96,3 +96,15 @@ int File::ioctl(uint64_t req, void* argp) {
     if (!m_inode) return -1;
     return m_inode->ioctl(req, argp);
 }
+
+int File::readdir(uint32_t index, DirEntry* dir) {
+    if (!m_inode) return -1;
+    return m_inode->readdir(index, dir);
+}
+
+int File::truncate(uint64_t size) {
+    uint32_t mode = m_flags & 0x3;
+    if (mode != O_WRONLY && mode != O_RDWR) return -1;
+    if (!m_inode) return -1;
+    return m_inode->truncate(size);
+}

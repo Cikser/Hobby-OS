@@ -16,6 +16,7 @@
 static constexpr int LINUX_EFAULT = 14;
 static constexpr int LINUX_ENOENT = 2;
 static constexpr int LINUX_EBADF = 9;
+static constexpr int LINUX_EBUSY = 16;
 
 void SyscallHandler::handle(TrapFrame* tf) {
     switch (tf->a7) {
@@ -618,25 +619,19 @@ uint64_t SyscallHandler::sys_unlinkat(TrapFrame* tf) {
     AutoPath path(copyPathFromUser(buf));
     if (!path.valid()) return (uint64_t)-LINUX_EFAULT;
 
-    char* targetPathPtr = nullptr;
+    Process* proc = PCB::runningProcess();
+    if (!proc) return (uint64_t)-LINUX_EFAULT;
 
-    if (path.path[0] == '/') {
-        targetPathPtr = kstrdup(path.path, PATH_MAX);
-    }
-    else if (dirfd == -100) {
-        Process* proc = PCB::runningProcess();
-        if (!proc) return (uint64_t)-LINUX_EFAULT;
-        targetPathPtr = proc->resolveRelative(path.path);
-    }
-    else {
+    if (path.path[0] != '/' && dirfd != -100)
         return (uint64_t)-LINUX_ENOENT;
-    }
 
-    AutoPath fullPath(targetPathPtr);
+    AutoPath fullPath(proc->resolveRelative(path.path));
     if (!fullPath.valid()) return (uint64_t)-LINUX_EFAULT;
 
     int ret = VFS::unlink(fullPath, flags);
-    return (ret == 0) ? 0 : (uint64_t)-LINUX_ENOENT;
+    if (ret == 0) return 0;
+    if (ret == -16) return (uint64_t)-LINUX_EBUSY;
+    return (uint64_t)-LINUX_ENOENT;
 }
 
 uint64_t SyscallHandler::sys_futex(TrapFrame* tf) {
@@ -728,7 +723,7 @@ uint64_t SyscallHandler::sys_newfstatat(TrapFrame* tf) {
 
     if (flags & AT_EMPTY_PATH) {
         if (dirfd == -100) {
-            inode = VFS::getInode(2);
+            inode = VFS::resolvePath(".");
         }
         else {
             File* f = PCB::runningProcess()->getFile(dirfd);
@@ -783,26 +778,15 @@ uint64_t SyscallHandler::sys_getdents64(TrapFrame* tf) {
     File* file = PCB::runningProcess()->getFile(fd);
     if (!file) return (uint64_t)-1;
 
-    uint64_t startIdx = file->tell();
+    uint64_t idx = file->tell();
 
     RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
 
     uint64_t written = 0;
-    uint64_t idx = startIdx;
 
     while (written < count) {
         DirEntry entry;
-        InodeStat st;
-        int sret = file->fstat(&st);
-        if (sret != 0) break;
-
-        VfsInode* inode = VFS::getInode((uint32_t)st.st_ino);
-        if (!inode) break;
-
-        int ret = inode->readdir((uint32_t)idx, &entry);
-        VFS::putInode(inode, (uint32_t)st.st_ino);
-
-        if (ret != 0) break;
+        if (file->readdir((uint32_t)idx, &entry) != 0) break;
 
         uint64_t namelen = 0;
         while (entry.name[namelen]) namelen++;
@@ -1050,16 +1034,7 @@ uint64_t SyscallHandler::sys_ftruncate(TrapFrame* tf) {
     File* file = PCB::runningProcess()->getFile(fd);
     if (!file) return (uint64_t)-1;
 
-    InodeStat st;
-    if (file->fstat(&st) != 0) return (uint64_t)-1;
-
-    VfsInode* inode = VFS::getInode((uint32_t)st.st_ino);
-    if (!inode) return (uint64_t)-1;
-
-    int ret = inode->truncate((uint64_t)len);
-    VFS::putInode(inode, (uint32_t)st.st_ino);
-
-    return ret == 0 ? 0 : (uint64_t)-1;
+    return file->truncate((uint64_t)len) == 0 ? 0 : (uint64_t)-1;
 }
 
 uint64_t SyscallHandler::sys_getppid(TrapFrame* tf) {
@@ -1537,6 +1512,7 @@ uint64_t SyscallHandler::sys_statx(TrapFrame* tf) {
             memset(sx, 0, sizeof(statx_t));
             sx->stx_mask = mask;
             sx->stx_ino = ist.st_ino;
+            sx->stx_dev_minor = (uint32_t)ist.st_dev;
             sx->stx_mode = (uint16_t)ist.st_mode;
             sx->stx_nlink = ist.st_nlink;
             sx->stx_uid = ist.st_uid;
@@ -1565,6 +1541,7 @@ uint64_t SyscallHandler::sys_statx(TrapFrame* tf) {
     memset(sx, 0, sizeof(statx_t));
     sx->stx_mask = mask;
     sx->stx_ino = ist.st_ino;
+    sx->stx_dev_minor = (uint32_t)ist.st_dev;
     sx->stx_mode = (uint16_t)ist.st_mode;
     sx->stx_nlink = ist.st_nlink;
     sx->stx_uid = ist.st_uid;

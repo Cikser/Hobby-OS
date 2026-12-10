@@ -2,10 +2,10 @@
 #include "../io/console/console.h"
 
 KMemCache<CachedInode>* CachedInode::s_cache = nullptr;
-LRUCache<uint32_t, CachedInode*>* InodeCache::s_cache = nullptr;
+LRUCache<uint64_t, CachedInode*>* InodeCache::s_cache = nullptr;
 Lock InodeCache::s_lock;
 
-static void freeCachedInode(const uint32_t& key, CachedInode*& ci) {
+static void freeCachedInode(const uint64_t& key, CachedInode*& ci) {
     if (ci) {
         VfsMount* m = ci->mount;
         VfsInode* in = ci->inode;
@@ -16,8 +16,8 @@ static void freeCachedInode(const uint32_t& key, CachedInode*& ci) {
     }
 }
 
-uint32_t InodeCache::makeKey(VfsMount* mount, uint32_t inodeNum) {
-    return inodeNum;
+uint64_t InodeCache::makeKey(VfsMount* mount, uint32_t inodeNum) {
+    return ((uint64_t)mount->id() << 32) | inodeNum;
 }
 
 VfsInode* InodeCache::lookup(VfsMount* mount, uint32_t inodeNum) {
@@ -28,7 +28,7 @@ VfsInode* InodeCache::lookup(VfsMount* mount, uint32_t inodeNum) {
         return nullptr;
     }
 
-    uint32_t key = makeKey(mount, inodeNum);
+    uint64_t key = makeKey(mount, inodeNum);
     if (!s_cache->contains(key)) {
         s_lock.release();
         return nullptr;
@@ -44,10 +44,10 @@ VfsInode* InodeCache::insert(VfsMount* mount, uint32_t inodeNum, VfsInode* inode
     s_lock.acquire();
 
     if (!s_cache) {
-        s_cache = new LRUCache<uint32_t, CachedInode*>(freeCachedInode);
+        s_cache = new LRUCache<uint64_t, CachedInode*>(freeCachedInode);
     }
 
-    uint32_t key = makeKey(mount, inodeNum);
+    uint64_t key = makeKey(mount, inodeNum);
 
     if (s_cache->contains(key)) {
         CachedInode* existing = s_cache->at(key);
@@ -76,7 +76,7 @@ void InodeCache::acquire(VfsMount* mount, uint32_t inodeNum) {
         Console::panic("InodeCache::acquire(): cache not initialized");
     }
 
-    uint32_t key = makeKey(mount, inodeNum);
+    uint64_t key = makeKey(mount, inodeNum);
     if (!s_cache->contains(key)) {
         s_lock.release();
         Console::panic("InodeCache::acquire(): inode not in cache");
@@ -94,7 +94,7 @@ void InodeCache::release(VfsMount* mount, uint32_t inodeNum) {
         return;
     }
 
-    uint32_t key = makeKey(mount, inodeNum);
+    uint64_t key = makeKey(mount, inodeNum);
     if (!s_cache->contains(key)) {
         s_lock.release();
         return;
@@ -128,7 +128,7 @@ void InodeCache::invalidate(VfsMount* mount, uint32_t inodeNum) {
         return;
     }
 
-    uint32_t key = makeKey(mount, inodeNum);
+    uint64_t key = makeKey(mount, inodeNum);
     if (!s_cache->contains(key)) {
         s_lock.release();
         return;
@@ -146,7 +146,7 @@ void InodeCache::invalidate(VfsMount* mount, uint32_t inodeNum) {
     }
     else {
         s_cache->erase(key);
-        uint32_t ghostKey = key | 0x80000000u;
+        uint64_t ghostKey = key | (1ULL << 63);
         if (s_cache->contains(ghostKey)) {
             VfsMount* m  = ci->mount;
             VfsInode* in = ci->inode;

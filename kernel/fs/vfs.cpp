@@ -7,33 +7,91 @@
 #include "../proc/process/process.h"
 #include "path_utils.h"
 
-VfsMount* VFS::m_mount = nullptr;
+MountPoint* VFS::s_mounts = nullptr;
+VfsMount* VFS::s_rootFs = nullptr;
+Lock VFS::s_mountLock;
+uint32_t VFS::s_nextMountId = 0;
 
 void VFS::init() {
-    mount(new Ext2Mount());
+    mount("/", new Ext2Mount());
     Console::kprintf("VFS initialized\n");
 }
 
-void VFS::mount(VfsMount* mount) {
-    m_mount = mount;
+int VFS::mount(char* path, VfsMount* fs) {
+    if (!path || path[0] != '/' || !fs) return -1;
+    bool isRoot = (path[1] == '\0');
+    if (isRoot == (s_mounts != nullptr)) return -1;
+
+    if (!isRoot) {
+        if (path[strlen(path) - 1] == '/') return -1;
+        VfsInode* target = resolvePath(path);
+        if (!target) return -1;
+        bool dir = target->isDir();
+        putInode(target, target->inodeNum());
+        if (!dir) return -1;
+    }
+
+    auto* mp = new MountPoint();
+    mp->path = kstrdup(path, PATH_MAX);
+    mp->pathLen = strlen(path);
+    mp->fs = fs;
+
+    s_mountLock.acquire();
+    fs->m_id = ++s_nextMountId;
+    mp->next = s_mounts;
+    s_mounts = mp;
+    if (isRoot) s_rootFs = fs;
+    s_mountLock.release();
+
+    if (!isRoot) PathCache::invalidatePrefix(path);
+    return 0;
 }
 
-VfsInode* VFS::getInode(uint32_t inodeNum) {
-    VfsInode* cached = InodeCache::lookup(m_mount, inodeNum);
+bool VFS::isMountPoint(const char* abs) {
+    bool found = false;
+    uint64_t len = strlen(abs);
+    s_mountLock.acquire();
+    for (auto* m = s_mounts; m; m = m->next) {
+        if (m->pathLen == len && strcmp(m->path, abs) == 0) {
+            found = true;
+            break;
+        }
+    }
+    s_mountLock.release();
+    return found;
+}
+
+MountPoint* VFS::findMount(const char* abs, const char** rel) {
+    MountPoint* best = nullptr;
+    s_mountLock.acquire();
+    for (auto* m = s_mounts; m; m = m->next) {
+        if (strncmp(abs, m->path, m->pathLen) != 0) continue;
+        char c = abs[m->pathLen];
+        if (m->pathLen > 1 && c != '\0' && c != '/') continue;
+        if (!best || m->pathLen > best->pathLen) best = m;
+    }
+    s_mountLock.release();
+    *rel = abs + (best->pathLen > 1 ? best->pathLen : 0);
+    return best;
+}
+
+VfsInode* VFS::getInode(VfsMount* fs, uint32_t inodeNum) {
+    VfsInode* cached = InodeCache::lookup(fs, inodeNum);
     if (cached) return cached;
 
-    VfsInode* fresh = m_mount->getInode(inodeNum);
+    VfsInode* fresh = fs->getInode(inodeNum);
     if (!fresh) return nullptr;
 
-    return InodeCache::insert(m_mount, inodeNum, fresh);
+    return InodeCache::insert(fs, inodeNum, fresh);
 }
 
 void VFS::putInode(VfsInode* inode, uint32_t inodeNum) {
-    InodeCache::release(m_mount, inodeNum);
+    if (VfsMount* fs = inode->mount())
+        InodeCache::release(fs, inodeNum);
 }
 
 File* VFS::open(const char* path, uint32_t flags) {
-    if (!m_mount) return nullptr;
+    if (!s_mounts) return nullptr;
 
     VfsInode* inode = resolvePath(path, true);
 
@@ -56,7 +114,8 @@ File* VFS::open(const char* path, uint32_t flags) {
             return nullptr;
         }
 
-        VfsInode* created = m_mount->create(parent, name);
+        VfsMount* fs = parent->mount();
+        VfsInode* created = fs->create(parent, name);
         putInode(parent, parent->inodeNum());
 
         if (!created) {
@@ -65,12 +124,12 @@ File* VFS::open(const char* path, uint32_t flags) {
         }
 
         uint32_t num = created->inodeNum();
-        VfsInode* cached = InodeCache::insert(m_mount, num, created);
+        VfsInode* cached = InodeCache::insert(fs, num, created);
 
         PathCache::insert(absPath, num);
         MemoryAllocator::kfree(absPath);
 
-        return new File(cached, m_mount, flags);
+        return new File(cached, fs, flags);
     }
     uint32_t accessMode = flags & 0x3;
     bool canWrite = (accessMode == File::O_WRONLY || accessMode == File::O_RDWR);
@@ -83,11 +142,11 @@ File* VFS::open(const char* path, uint32_t flags) {
         inode->truncate(0);
     }
 
-    return new File(inode, m_mount, flags);
+    return new File(inode, inode->mount(), flags);
 }
 
 int VFS::mkdir(const char* path) {
-    if (!m_mount) return -1;
+    if (!s_mounts) return -1;
 
     const char* name = nullptr;
     VfsInode* parent = resolveParent(path, &name);
@@ -101,14 +160,15 @@ int VFS::mkdir(const char* path) {
         return -1;
     }
 
-    int ret = m_mount->mkdir(parent, name);
+    VfsMount* fs = parent->mount();
+    int ret = fs->mkdir(parent, name);
     putInode(parent, parent->inodeNum());
     PathCache::invalidate(path);
     return ret;
 }
 
 int VFS::create(const char* path) {
-    if (!m_mount) return -1;
+    if (!s_mounts) return -1;
 
     const char* name = nullptr;
     VfsInode* parent = resolveParent(path, &name);
@@ -122,19 +182,20 @@ int VFS::create(const char* path) {
         return -1;
     }
 
-    VfsInode* created = m_mount->create(parent, name);
+    VfsMount* fs = parent->mount();
+    VfsInode* created = fs->create(parent, name);
     putInode(parent, parent->inodeNum());
     if (!created) return -1;
 
     uint32_t num = created->inodeNum();
     PathCache::insert(path, num);
-    InodeCache::insert(m_mount, num, created);
-    InodeCache::release(m_mount, num);
+    InodeCache::insert(fs, num, created);
+    InodeCache::release(fs, num);
     return 0;
 }
 
 int VFS::symlink(const char* target, const char* linkPath) {
-    if (!m_mount) return -1;
+    if (!s_mounts) return -1;
 
     const char* name = nullptr;
     VfsInode* parent = resolveParent(linkPath, &name);
@@ -148,18 +209,19 @@ int VFS::symlink(const char* target, const char* linkPath) {
         return -1;
     }
 
-    VfsInode* created = m_mount->symlink(parent, name, target);
+    VfsMount* fs = parent->mount();
+    VfsInode* created = fs->symlink(parent, name, target);
     putInode(parent, parent->inodeNum());
     if (!created) return -1;
 
     uint32_t num = created->inodeNum();
-    InodeCache::insert(m_mount, num, created);
-    InodeCache::release(m_mount, num);
+    InodeCache::insert(fs, num, created);
+    InodeCache::release(fs, num);
     return 0;
 }
 
 int VFS::unlink(const char* path, uint32_t flags) {
-    if (!m_mount) return -1;
+    if (!s_mounts) return -1;
 
     const char* name = nullptr;
     VfsInode* parent = resolveParent(path, &name);
@@ -171,6 +233,12 @@ int VFS::unlink(const char* path, uint32_t flags) {
     if (!name || *name == '\0') {
         putInode(parent, parent->inodeNum());
         return -1;
+    }
+
+    VfsMount* fs = parent->mount();
+    if (isMountPoint(path)) {
+        putInode(parent, parent->inodeNum());
+        return -16;
     }
 
     VfsInode* target = resolvePath(path);
@@ -185,16 +253,66 @@ int VFS::unlink(const char* path, uint32_t flags) {
         }
     }
 
-    int ret = m_mount->unlink(parent, name);
+    int ret = fs->unlink(parent, name);
     putInode(parent, parent->inodeNum());
 
     if (ret == 0 && targetNum != 0) {
         PathCache::invalidate(path);
-        InodeCache::invalidate(m_mount, targetNum);
+        InodeCache::invalidate(fs, targetNum);
     }
 
     return ret;
 }
+
+
+int VFS::rename(const char* oldPath, const char* newPath) {
+    if (!s_mounts) return -1;
+
+    const char* oldName = nullptr;
+    VfsInode* oldParent = resolveParent(oldPath, &oldName);
+    if (!oldParent) return -1;
+    if (!oldParent->isDir() || !oldName || *oldName == '\0') {
+        putInode(oldParent, oldParent->inodeNum());
+        return -1;
+    }
+
+    const char* newName = nullptr;
+    VfsInode* newParent = resolveParent(newPath, &newName);
+    if (!newParent) {
+        putInode(oldParent, oldParent->inodeNum());
+        return -1;
+    }
+    if (!newParent->isDir() || !newName || *newName == '\0') {
+        putInode(oldParent, oldParent->inodeNum());
+        putInode(newParent, newParent->inodeNum());
+        return -1;
+    }
+
+    if (oldParent->mount() != newParent->mount()) {
+        putInode(oldParent, oldParent->inodeNum());
+        putInode(newParent, newParent->inodeNum());
+        return -1;
+    }
+
+    if (isMountPoint(oldPath) || isMountPoint(newPath)) {   // EBUSY
+        putInode(oldParent, oldParent->inodeNum());
+        putInode(newParent, newParent->inodeNum());
+        return -16;
+    }
+
+    int ret = oldParent->mount()->rename(oldParent, oldName, newParent, newName);
+
+    putInode(oldParent, oldParent->inodeNum());
+    putInode(newParent, newParent->inodeNum());
+
+    if (ret == 0) {
+        PathCache::invalidate(oldPath);
+        PathCache::invalidate(newPath);
+    }
+
+    return ret;
+}
+
 static constexpr int MAX_SYMLINK_DEPTH = 8;
 
 static const char* findLastSlash(const char* str) {
@@ -207,7 +325,7 @@ static const char* findLastSlash(const char* str) {
 }
 
 VfsInode* VFS::resolvePath(const char* path, bool followFinal, int depth) {
-    if (!m_mount || !path) return nullptr;
+    if (!s_mounts || !path) return nullptr;
     if (depth > MAX_SYMLINK_DEPTH) return nullptr;
 
     char* absolutePath = nullptr;
@@ -223,10 +341,18 @@ VfsInode* VFS::resolvePath(const char* path, bool followFinal, int depth) {
 
     if (!absolutePath) return nullptr;
 
+    const char* rel = nullptr;
+    MountPoint* mp = findMount(absolutePath, &rel);
+    if (!mp) {
+        MemoryAllocator::kfree(absolutePath);
+        return nullptr;
+    }
+    VfsMount* fs = mp->fs;
+
     if (followFinal) {
         uint32_t cachedNum = PathCache::lookup(absolutePath);
         if (cachedNum != 0) {
-            VfsInode* inode = getInode(cachedNum);
+            VfsInode* inode = getInode(fs, cachedNum);
             if (inode) {
                 if (!inode->isSymlink()) {
                     MemoryAllocator::kfree(absolutePath);
@@ -238,8 +364,9 @@ VfsInode* VFS::resolvePath(const char* path, bool followFinal, int depth) {
         }
     }
 
-    VfsInode* current = getInode(2);
-    const char* p = absolutePath + 1;
+    VfsInode* current = getInode(fs, fs->rootIno());
+    const char* p = rel;
+    if (*p == '/') p++;
 
     char* component = (char*)MemoryAllocator::kmalloc(PATH_MAX + 1);
     if (!component) {
@@ -268,7 +395,7 @@ VfsInode* VFS::resolvePath(const char* path, bool followFinal, int depth) {
         for (uint32_t i = 0; current->readdir(i, &entry) == 0; i++) {
             if (strcmp(entry.name, component) == 0) {
                 putInode(current, current->inodeNum());
-                current = getInode(entry.inodeNum);
+                current = getInode(fs, entry.inodeNum);
                 found = true;
                 break;
             }
@@ -362,7 +489,7 @@ VfsInode* VFS::resolvePath(const char* path, bool followFinal, int depth) {
 }
 
 VfsInode* VFS::resolveParent(const char* path, const char** outName) {
-    if (!m_mount) return nullptr;
+    if (!s_mounts) return nullptr;
     if (path[0] != '/') return nullptr;
 
     const char* lastSlash = path;
@@ -372,7 +499,7 @@ VfsInode* VFS::resolveParent(const char* path, const char** outName) {
     *outName = lastSlash + 1;
 
     if (lastSlash == path)
-        return getInode(2);
+        return resolvePath("/");
 
     uint64_t len = lastSlash - path;
     char* parentPath = (char*)MemoryAllocator::kmalloc(len + 1);
@@ -384,40 +511,4 @@ VfsInode* VFS::resolveParent(const char* path, const char** outName) {
     VfsInode* result = resolvePath(parentPath);
     MemoryAllocator::kfree(parentPath);
     return result;
-}
-
-int VFS::rename(const char* oldPath, const char* newPath) {
-    if (!m_mount) return -1;
-
-    const char* oldName = nullptr;
-    VfsInode* oldParent = resolveParent(oldPath, &oldName);
-    if (!oldParent) return -1;
-    if (!oldParent->isDir() || !oldName || *oldName == '\0') {
-        putInode(oldParent, oldParent->inodeNum());
-        return -1;
-    }
-
-    const char* newName = nullptr;
-    VfsInode* newParent = resolveParent(newPath, &newName);
-    if (!newParent) {
-        putInode(oldParent, oldParent->inodeNum());
-        return -1;
-    }
-    if (!newParent->isDir() || !newName || *newName == '\0') {
-        putInode(oldParent, oldParent->inodeNum());
-        putInode(newParent, newParent->inodeNum());
-        return -1;
-    }
-
-    int ret = m_mount->rename(oldParent, oldName, newParent, newName);
-
-    putInode(oldParent, oldParent->inodeNum());
-    putInode(newParent, newParent->inodeNum());
-
-    if (ret == 0) {
-        PathCache::invalidate(oldPath);
-        PathCache::invalidate(newPath);
-    }
-
-    return ret;
 }

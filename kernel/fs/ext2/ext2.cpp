@@ -395,7 +395,7 @@ int Ext2Mount::mkdir(VfsInode* parent, const char* path) {
     Ext2InodeDisk raw = {};
     raw.i_mode = EXT2_S_IFDIR | 0755;
     raw.i_links_count = 1;
-    raw.i_size = 0;
+    raw.i_size = m_blockSize;
     raw.i_blocks = sectorsPerBlock();
     raw.i_block[0] = block;
     writeRawInode(num, raw);
@@ -657,6 +657,8 @@ uint32_t Ext2Inode::blockMapAlloc(uint32_t logical) {
     return 0;
 }
 
+VfsMount* Ext2Inode::mount() const { return m_mount; }
+
 bool Ext2Inode::isDir() {
     return (m_raw.i_mode & 0xF000) == EXT2_S_IFDIR;
 }
@@ -670,6 +672,7 @@ int Ext2Inode::stat(InodeStat* out) {
 
     memset(out, 0, sizeof(InodeStat));
 
+    out->st_dev = m_mount->id();
     out->st_ino = m_num;
     out->st_mode = m_raw.i_mode;
     out->st_nlink = m_raw.i_links_count;

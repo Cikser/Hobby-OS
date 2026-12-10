@@ -412,7 +412,7 @@ static void test_file_rw(void) {
     int64_t pos = lseek(fd, 0, SEEK_SET);
     check(pos == 0, "seek to start");
 
-    char buf[32];
+    char buf[256];
     ssize_t r = read(fd, buf, 16);
     check(r == 16, "read 16 bytes back");
     check(memcmp(buf, msg, 16) == 0, "read data matches written data");

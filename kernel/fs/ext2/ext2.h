@@ -32,6 +32,7 @@ public:
     int truncate(uint64_t size) override;
     bool isSymlink() override;
     int readlink(char* buf, uint64_t bufsize) override;
+    VfsMount* mount() const override;
 
 private:
     friend class Ext2Mount;
@@ -57,6 +58,7 @@ public:
     int unlink(VfsInode* parent, const char* path) override;
     VfsInode* symlink(VfsInode* parent, const char* name, const char* target) override;
     int rename(VfsInode* oldParent, const char* oldName, VfsInode* newParent, const char* newName) override;
+    virtual uint32_t rootIno() const override { return EXT2_ROOT_INODE; }
 
 private:
     friend class Ext2Inode;

@@ -4,10 +4,17 @@
 #include "vfs_inode.h"
 #include "file.h"
 
+struct MountPoint {
+    char* path;
+    uint64_t pathLen;
+    VfsMount* fs;
+    MountPoint* next;
+};
+
 class VFS {
 public:
     static void init();
-    static void mount(VfsMount* mount);
+    static int mount(char* path, VfsMount* fs);
     static File* open(const char* path, uint32_t flags);
     static int mkdir(const char* path);
     static int create(const char* path);
@@ -23,10 +30,16 @@ private:
     static VfsInode* resolvePath(const char* path, bool followFinal = true, int depth = 0);
     static VfsInode* resolveParent(const char* path, const char** outName);
 
-    static VfsInode* getInode(uint32_t inodeNum);
+    static MountPoint* findMount(const char* absPath, const char** rel);
+    static bool isMountPoint(const char* absPath);
+
+    static VfsInode* getInode(VfsMount* fs, uint32_t inodeNum);
     static void putInode(VfsInode* inode, uint32_t inodeNum);
 
-    static VfsMount* m_mount;
+    static MountPoint* s_mounts;
+    static VfsMount* s_rootFs;
+    static Lock s_mountLock;
+    static uint32_t s_nextMountId;
 };
 
 #endif

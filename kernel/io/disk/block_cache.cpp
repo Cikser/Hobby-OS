@@ -48,6 +48,7 @@ void* BlockCache::insert(uint64_t sectorNum, const void* data) {
 
     auto* cb = new CachedBlock();
     cb->sectorNum = sectorNum;
+    cb->dirty = false;
     memcpy(cb->data, data, Disk::SECTOR_SIZE);
 
     s_cache->insert(sectorNum, cb);

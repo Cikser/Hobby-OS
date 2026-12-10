@@ -34,10 +34,10 @@ public:
     static void flush();
 
 private:
-    static LRUCache<uint32_t, CachedInode*>* s_cache;
+    static LRUCache<uint64_t, CachedInode*>* s_cache;
     static Lock s_lock;
 
-    static uint32_t makeKey(VfsMount* mount, uint32_t inodeNum);
+    static uint64_t makeKey(VfsMount* mount, uint32_t inodeNum);
 };
 
 #endif

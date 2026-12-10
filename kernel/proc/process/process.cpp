@@ -12,6 +12,7 @@
 #include "../elf/elf.h"
 #include "../../io/terminal/tty_inode.h"
 #include "../sync/futex.h"
+#include "../../trap/trap.h"
 
 KMemCache<Process>* Process::s_cache = nullptr;
 Process* Process::s_init = nullptr;
@@ -35,7 +36,9 @@ Process::Process(PMT* pmt, uint64_t entry, Process* parent, FdTable* fdTable) :
     m_allNext(nullptr)
 {
     m_tgid = m_pid;
+    m_startTime = TrapHandler::getTicks();
     if (parent) {
+        copyExecInfo(parent);
         m_fdTable = fdTable ? fdTable : parent->m_fdTable->clone();
         m_cwdInode = parent->m_cwdInode;
         m_cwdPath  = kstrdup(parent->m_cwdPath, PATH_MAX);
@@ -105,6 +108,7 @@ void Process::clear() {
         MemoryAllocator::kfree(m_cwdPath);
         m_cwdPath = nullptr;
     }
+    freeExecInfo();
     /*if (m_signalHandler && m_signalHandler->release()) {
         delete m_signalHandler;
         m_signalHandler = nullptr;
@@ -232,6 +236,7 @@ Process* Process::createInit(const char* path) {
     };
 
     uint64_t initialSp = proc->setupInitialStack(path, *info, randomBytes, default_argv, default_envp);
+    proc->setExecInfo(path, default_argv);
 
     proc->m_entry = info->entry;
     proc->m_trapFrame->sepc = info->entry;
@@ -325,6 +330,7 @@ int Process::exec(const char* elfPath, char* argv[], char* envp[]) {
     }
 
     if (m_signalHandler) m_signalHandler->resetForExec();
+    setExecInfo(elfPath, argv);
 
     m_ustack = newUstack;
     uint64_t ustackPa = MemoryLayout::v2p((uint64_t)m_ustack);
@@ -857,4 +863,186 @@ uint32_t Process::setUmask(uint32_t mask) {
     uint32_t old = m_umask;
     m_umask = mask & 0777;
     return old;
+}
+
+static constexpr uint32_t CMDLINE_MAX = 4096;
+
+void Process::setExecInfo(const char* path, char* argv[]) {
+    char comm[sizeof(m_comm)] = {};
+    const char* base = path;
+    for (const char* p = path; *p; p++)
+        if (*p == '/') base = p + 1;
+    strncpy(comm, base, sizeof(comm) - 1);
+
+    uint32_t len = 0;
+    if (argv) {
+        for (int i = 0; argv[i]; i++) {
+            uint32_t n = strlen(argv[i]) + 1;
+            if (len + n > CMDLINE_MAX) break;
+            len += n;
+        }
+    }
+    if (len == 0) len = strlen(path) + 1;
+
+    char* cmdline = (char*)MemoryAllocator::kmalloc(len);
+    if (cmdline) {
+        if (argv && argv[0]) {
+            uint32_t pos = 0;
+            for (int i = 0; argv[i] && pos < len; i++) {
+                uint32_t n = strlen(argv[i]) + 1;
+                if (pos + n > len) break;
+                memcpy(cmdline + pos, argv[i], n);
+                pos += n;
+            }
+        }
+        else {
+            memcpy(cmdline, path, len);
+        }
+    }
+
+    char* exe = resolveRelative(path);
+
+    s_allLock.acquire();
+    char* oldCmdline = m_cmdline;
+    char* oldExe = m_exePath;
+    memcpy(m_comm, comm, sizeof(m_comm));
+    m_cmdline = cmdline;
+    m_cmdlineLen = cmdline ? len : 0;
+    m_exePath = exe;
+    s_allLock.release();
+
+    if (oldCmdline) MemoryAllocator::kfree(oldCmdline);
+    if (oldExe) MemoryAllocator::kfree(oldExe);
+}
+
+void Process::copyExecInfo(const Process* parent) {
+    memcpy(m_comm, parent->m_comm, sizeof(m_comm));
+    m_cmdlineLen = 0;
+    m_cmdline = nullptr;
+    if (parent->m_cmdline) {
+        m_cmdline = (char*)MemoryAllocator::kmalloc(parent->m_cmdlineLen);
+        if (m_cmdline) {
+            memcpy(m_cmdline, parent->m_cmdline, parent->m_cmdlineLen);
+            m_cmdlineLen = parent->m_cmdlineLen;
+        }
+    }
+    m_exePath = parent->m_exePath ? kstrdup(parent->m_exePath, PATH_MAX) : nullptr;
+}
+
+void Process::freeExecInfo() {
+    if (m_cmdline) MemoryAllocator::kfree(m_cmdline);
+    if (m_exePath) MemoryAllocator::kfree(m_exePath);
+    m_cmdline = nullptr;
+    m_cmdlineLen = 0;
+    m_exePath = nullptr;
+}
+
+Process* Process::findLocked(pid_t pid) {
+    for (Process* p = s_allHead; p; p = p->m_allNext)
+        if (p->m_pid == pid) return p;
+    return nullptr;
+}
+
+static char stateChar(ProcState s) {
+    switch (s) {
+    case ProcState::READY:
+    case ProcState::RUNNING:  return 'R';
+    case ProcState::BLOCKED:
+    case ProcState::SLEEPING: return 'S';
+    case ProcState::STOPPED:  return 'T';
+    case ProcState::ZOMBIE:   return 'Z';
+    }
+    return '?';
+}
+
+bool Process::exists(pid_t pid) {
+    s_allLock.acquire();
+    bool found = findLocked(pid) != nullptr;
+    s_allLock.release();
+    return found;
+}
+
+bool Process::snapshot(pid_t pid, ProcInfo* out) {
+    s_allLock.acquire();
+    Process* p = findLocked(pid);
+    if (!p) {
+        s_allLock.release();
+        return false;
+    }
+
+    out->pid = p->m_pid;
+    out->ppid = p->ppid();
+    out->pgid = p->m_pgid;
+    out->sid = p->m_sid;
+    out->state = stateChar(p->m_state);
+
+    out->threads = 1;
+    for (Thread* t = p->m_threads; t; t = t->m_nextThread)
+        if (t->m_state != ProcState::ZOMBIE) out->threads++;
+
+    out->utime = p->m_utime;
+    out->stime = p->m_stime;
+    out->startTime = p->m_startTime;
+    out->vsize = (p->m_segTable ? p->m_segTable->totalSize() : 0) +
+                 (p->m_mmap ? p->m_mmap->totalSize() : 0);
+    memcpy(out->comm, p->m_comm, sizeof(out->comm));
+    out->comm[sizeof(out->comm) - 1] = '\0';
+
+    s_allLock.release();
+    return true;
+}
+
+int Process::copyCmdline(pid_t pid, char* buf, uint64_t len) {
+    s_allLock.acquire();
+    Process* p = findLocked(pid);
+    if (!p) {
+        s_allLock.release();
+        return -1;
+    }
+    uint64_t n = p->m_cmdlineLen < len ? p->m_cmdlineLen : len;
+    if (n) memcpy(buf, p->m_cmdline, n);
+    s_allLock.release();
+    return (int)n;
+}
+
+int Process::copyExePath(pid_t pid, char* buf, uint64_t len) {
+    s_allLock.acquire();
+    Process* p = findLocked(pid);
+    if (!p || !p->m_exePath) {
+        s_allLock.release();
+        return -1;
+    }
+    uint64_t n = strlen(p->m_exePath);
+    if (n > len) n = len;
+    memcpy(buf, p->m_exePath, n);
+    s_allLock.release();
+    return (int)n;
+}
+
+pid_t Process::pidAt(uint32_t index) {
+    s_allLock.acquire();
+    pid_t result = 0;
+    for (Process* p = s_allHead; p; p = p->m_allNext) {
+        uint32_t rank = 0;
+        for (Process* q = s_allHead; q; q = q->m_allNext)
+            if (q->m_pid < p->m_pid) rank++;
+        if (rank == index) {
+            result = p->m_pid;
+            break;
+        }
+    }
+    s_allLock.release();
+    return result;
+}
+
+uint32_t Process::count(uint32_t* running) {
+    s_allLock.acquire();
+    uint32_t total = 0, run = 0;
+    for (Process* p = s_allHead; p; p = p->m_allNext) {
+        total++;
+        if (p->m_state == ProcState::READY || p->m_state == ProcState::RUNNING) run++;
+    }
+    s_allLock.release();
+    if (running) *running = run;
+    return total;
 }

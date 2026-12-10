@@ -67,6 +67,8 @@ public:
     Mmap* clone(PMT* newPmt, SegmentTable* newSegTable) const;
     MmapRegion* find(uint64_t va) const;
 
+    uint64_t totalSize() const;
+
     void* operator new(size_t size) {
         if (!s_cache) s_cache = new KMemCache<Mmap>();
         return s_cache->alloc();

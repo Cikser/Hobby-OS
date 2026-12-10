@@ -3768,6 +3768,219 @@ static void test_devfs(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  96. procfs                                                          */
+/* ------------------------------------------------------------------ */
+
+#ifndef S_IFREG
+#define S_IFREG 0100000
+#endif
+#ifndef S_IFLNK
+#define S_IFLNK 0120000
+#endif
+
+static int read_small(const char* path, char* buf, int cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    int n = (int)read(fd, buf, cap - 1);
+    close(fd);
+    if (n < 0) return -1;
+    buf[n] = '\0';
+    return n;
+}
+
+/* Parses "pid (comm) S ppid ..." from /proc/<pid>/stat. */
+static int parse_proc_stat(const char* buf, int* pid, char* comm, int comm_cap, char* state, int* ppid) {
+    const char* open_p = strchr(buf, '(');
+    const char* close_p = 0;
+    for (const char* q = buf; *q; q++)
+        if (*q == ')') close_p = q;
+    if (!open_p || !close_p || close_p < open_p || close_p[1] != ' ') return -1;
+
+    *pid = atoi(buf);
+    int len = (int)(close_p - open_p - 1);
+    if (len >= comm_cap) len = comm_cap - 1;
+    memcpy(comm, open_p + 1, len);
+    comm[len] = '\0';
+    *state = close_p[2];
+    *ppid = atoi(close_p + 4);
+    return 0;
+}
+
+static long meminfo_field(const char* buf, const char* key) {
+    size_t klen = strlen(key);
+    const char* p = buf;
+    while (*p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == ':') {
+            p += klen + 1;
+            while (*p == ' ' || *p == '\t') p++;
+            return atol(p);
+        }
+        while (*p && *p != '\n') p++;
+        if (*p) p++;
+    }
+    return -1;
+}
+
+static void test_procfs(void) {
+    section("96. procfs (/proc mount)");
+
+    struct stat sr, sp, sd;
+    int r = stat("/proc", &sp);
+    check(r == 0 && (sp.st_mode & S_IFMT) == S_IFDIR, "stat /proc is a directory");
+    stat("/", &sr);
+    stat("/dev", &sd);
+    check(sp.st_dev != sr.st_dev && sp.st_dev != sd.st_dev, "/proc is its own device");
+
+    /* /proc/self */
+    char buf[1024];
+    char pidstr[16];
+    itoa(getpid(), pidstr, 10);
+    ssize_t n = readlink("/proc/self", buf, sizeof(buf) - 1);
+    if (n > 0) buf[n] = '\0';
+    check(n > 0 && strcmp(buf, pidstr) == 0, "readlink /proc/self == getpid()");
+
+    struct stat sl;
+    check(lstat("/proc/self", &sl) == 0 && (sl.st_mode & S_IFMT) == S_IFLNK, "lstat /proc/self is a symlink");
+
+    /* /proc/self/stat goes through an intermediate relative symlink */
+    int spid = -1, sppid = -1;
+    char comm[32], state = '?';
+    r = read_small("/proc/self/stat", buf, sizeof(buf));
+    check(r > 0, "read /proc/self/stat");
+    if (r > 0) {
+        check(parse_proc_stat(buf, &spid, comm, sizeof(comm), &state, &sppid) == 0, "/proc/self/stat parses");
+        check(spid == getpid(), "stat pid matches getpid()");
+        check(sppid == getppid(), "stat ppid matches getppid()");
+        check(state == 'R', "own state is R");
+    }
+
+    char comm2[32];
+    r = read_small("/proc/self/comm", comm2, sizeof(comm2));
+    if (r > 0 && comm2[r - 1] == '\n') comm2[r - 1] = '\0';
+    check(r > 0 && strcmp(comm, comm2) == 0, "/proc/self/comm matches stat comm");
+
+    r = read_small("/proc/self/cmdline", buf, sizeof(buf));
+    check(r > 0 && buf[r - 1] == '\0', "/proc/self/cmdline is NUL terminated");
+
+    n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) buf[n] = '\0';
+    check(n > 0 && buf[0] == '/', "readlink /proc/self/exe is absolute");
+    struct stat se;
+    check(n > 0 && stat(buf, &se) == 0 && se.st_dev == sr.st_dev, "exe target exists on root fs");
+
+    /* readdir */
+    int fd = open("/proc", O_RDONLY);
+    check(fd >= 0, "open /proc");
+    if (fd >= 0) {
+        char dbuf[2048];
+        int has_self = 0, has_stat = 0, has_meminfo = 0, has_me = 0, sorted = 1;
+        long last = 0;
+        ssize_t got;
+        while ((got = getdents64(fd, (struct linux_dirent64*)dbuf, sizeof(dbuf))) > 0) {
+            ssize_t pos = 0;
+            while (pos < got) {
+                struct linux_dirent64* d = (struct linux_dirent64*)(dbuf + pos);
+                if (d->d_reclen == 0) break;
+                if (strcmp(d->d_name, "self") == 0) has_self = 1;
+                else if (strcmp(d->d_name, "stat") == 0) has_stat = 1;
+                else if (strcmp(d->d_name, "meminfo") == 0) has_meminfo = 1;
+                else if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                    long v = atol(d->d_name);
+                    if (v <= last) sorted = 0;
+                    last = v;
+                    if (strcmp(d->d_name, pidstr) == 0) has_me = 1;
+                }
+                pos += d->d_reclen;
+            }
+        }
+        check(has_self && has_stat && has_meminfo, "/proc lists self, stat, meminfo");
+        check(has_me, "/proc lists own pid");
+        check(sorted, "pid entries are in ascending order");
+        close(fd);
+    }
+
+    /* child lifecycle and exec info */
+    pid_t child = fork();
+    if (child == 0) {
+        const char* argv[] = { "sleep", "1", 0 };
+        const char* envp[] = { 0 };
+        execve("/bin/sleep", (char* const*)argv, (char* const*)envp);
+        exit(127);
+    }
+    struct timespec ts = { 0, 300 * 1000 * 1000 };
+    nanosleep(&ts, 0);
+
+    char path[64], cpid[16];
+    itoa(child, cpid, 10);
+
+    strcpy(path, "/proc/"); strcat(path, cpid); strcat(path, "/stat");
+    r = read_small(path, buf, sizeof(buf));
+    check(r > 0, "read /proc/<child>/stat");
+    if (r > 0) {
+        int cp = -1, cpp = -1;
+        char cs = '?';
+        parse_proc_stat(buf, &cp, comm, sizeof(comm), &cs, &cpp);
+        check(cp == child && cpp == getpid(), "child stat has right pid and ppid");
+        check(strcmp(comm, "sleep") == 0, "child comm is sleep after execve");
+        check(cs == 'S' || cs == 'R', "child is sleeping or runnable");
+    }
+
+    strcpy(path, "/proc/"); strcat(path, cpid); strcat(path, "/cmdline");
+    r = read_small(path, buf, sizeof(buf));
+    check(r == 8 && memcmp(buf, "sleep\0" "1\0", 8) == 0, "child cmdline is \"sleep\\01\\0\"");
+
+    strcpy(path, "/proc/"); strcat(path, cpid); strcat(path, "/exe");
+    n = readlink(path, buf, sizeof(buf) - 1);
+    if (n > 0) buf[n] = '\0';
+    check(n > 0 && strcmp(buf, "/bin/sleep") == 0, "child exe is /bin/sleep");
+
+    int st = 0;
+    waitpid(child, &st);
+    check(WEXITSTATUS(st) == 0, "child sleep exits 0");
+
+    strcpy(path, "/proc/"); strcat(path, cpid);
+    check(stat(path, &se) < 0, "/proc/<child> is gone after reap");
+
+    /* global files */
+    r = read_small("/proc/meminfo", buf, sizeof(buf));
+    long total = meminfo_field(buf, "MemTotal");
+    long freekb = meminfo_field(buf, "MemFree");
+    printf("    MemTotal=%d kB MemFree=%d kB\n", (int)total, (int)freekb);
+    check(r > 0 && total > 0 && freekb > 0 && freekb <= total, "/proc/meminfo has sane totals");
+
+    r = read_small("/proc/stat", buf, sizeof(buf));
+    check(r > 0 && strncmp(buf, "cpu ", 4) == 0, "/proc/stat starts with cpu line");
+
+    r = read_small("/proc/uptime", buf, sizeof(buf));
+    check(r > 0 && strchr(buf, '.') != 0, "/proc/uptime has seconds.fraction");
+
+    r = read_small("/proc/loadavg", buf, sizeof(buf));
+    check(r > 0 && strchr(buf, '/') != 0, "/proc/loadavg has running/total");
+
+    struct sysinfo si;
+    r = sysinfo(&si);
+    check(r == 0 && si.totalram > 0 && si.freeram <= si.totalram && si.procs >= 1, "sysinfo succeeds");
+    check(si.mem_unit > 0 && (long)(si.totalram * si.mem_unit / 1024) == total,
+          "sysinfo totalram agrees with MemTotal");
+
+    /* top pattern: chdir("/proc") and open relative names */
+    check(chdir("/proc") == 0, "chdir /proc");
+    r = read_small("stat", buf, sizeof(buf));
+    check(r > 0 && strncmp(buf, "cpu", 3) == 0, "relative open of stat inside /proc");
+    chdir("/");
+
+    /* read-only */
+    check(open("/proc/newfile", O_RDWR | O_CREAT) < 0, "O_CREAT in /proc fails");
+    fd = open("/proc/self/stat", O_RDWR);
+    if (fd >= 0) {
+        check(write(fd, "x", 1) < 0, "write to /proc/self/stat fails");
+        close(fd);
+    }
+    check(mkdir("/proc/sub", 0755) < 0, "mkdir in /proc fails");
+    check(rmdir("/proc") == -16, "rmdir /proc returns EBUSY");
+}
+
+/* ------------------------------------------------------------------ */
 /*  main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -3884,6 +4097,7 @@ void _start() {
     test_symlink();
     test_access();
     test_devfs();
+    test_procfs();
 
     print_summary();
     exit(0);

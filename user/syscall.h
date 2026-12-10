@@ -498,10 +498,6 @@ static inline int stat(const char* path, struct stat* st) {
     return newfstatat(AT_FDCWD, path, st, 0);
 }
 
-static inline int lstat(const char* path, struct stat* st) {
-    return newfstatat(AT_FDCWD, path, st, 0);
-}
-
 static inline ssize_t getdents64(int fd, struct linux_dirent64* buf, size_t count) {
     return (ssize_t)_SC3(SYS_GETDENTS64, fd, buf, count);
 }
@@ -1139,6 +1135,34 @@ static inline int renameat2(int olddirfd, const char* oldpath,
 
 static inline int rename(const char* oldpath, const char* newpath) {
     return renameat2(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
+}
+
+#define SYS_SYSINFO         179
+
+struct sysinfo {
+    long uptime;
+    unsigned long loads[3];
+    unsigned long totalram;
+    unsigned long freeram;
+    unsigned long sharedram;
+    unsigned long bufferram;
+    unsigned long totalswap;
+    unsigned long freeswap;
+    unsigned short procs;
+    unsigned short pad;
+    unsigned long totalhigh;
+    unsigned long freehigh;
+    unsigned int mem_unit;
+};
+
+static inline int sysinfo(struct sysinfo* info) {
+    return (int)_SC1(SYS_SYSINFO, info);
+}
+
+#define AT_SYMLINK_NOFOLLOW 0x100
+
+static inline int lstat(const char* path, struct stat* st) {
+    return newfstatat(AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
 }
 
 #endif

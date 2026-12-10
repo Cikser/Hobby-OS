@@ -1,5 +1,4 @@
 #include "trap.h"
-
 #include "garbage.h"
 #include "scheduler.h"
 #include "../hw/riscv.h"
@@ -10,10 +9,23 @@
 #include "../mm/vm/page_meta.h"
 #include "../mm/mem.h"
 #include "syscall/syscall.h"
+#include "../proc/process/process.h"
 
 extern "C" void _trap_kernel_entry();
 
 time_t TrapHandler::s_ticks = 0;
+CpuTicks TrapHandler::s_cpuTicks = { 0, 0, 0 };
+
+void TrapHandler::accountTick(bool fromUser) {
+    Process* proc = PCB::running() ? PCB::running()->owner() : nullptr;
+    if (!proc) {
+        s_cpuTicks.idle++;
+        return;
+    }
+    proc->accountTick(fromUser);
+    if (fromUser) s_cpuTicks.user++;
+    else s_cpuTicks.system++;
+}
 
 void TrapHandler::init() {
     RiscV::w_stvec((uint64_t)&_trap_kernel_entry);
@@ -33,6 +45,7 @@ void TrapHandler::handleTrap(TrapFrame* trapFrame) {
     uint64_t stval = RiscV::r_stval();
     uint64_t scause = RiscV::r_scause();
     uint64_t sepc = RiscV::r_sepc();
+    bool fromUser = !(RiscV::r_sstatus() & RiscV::SSTATUS_SPP);
     switch (scause) {
         case SYSCALL: {
             trapFrame->sepc += 4;
@@ -41,6 +54,7 @@ void TrapHandler::handleTrap(TrapFrame* trapFrame) {
         }
         case TIMER_INTERRUPT: {
             s_ticks++;
+            accountTick(fromUser);
             RiscV::mc_sip(RiscV::SIP_SSIP);
             Scheduler::awake();
             PCBGarbage::clear();

@@ -59,6 +59,8 @@ public:
 
     SegmentDesc* find(uint64_t va) const;
 
+    uint64_t totalSize() const;
+
     void clear();
 
     void* operator new(size_t) {

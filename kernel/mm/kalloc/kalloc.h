@@ -19,6 +19,10 @@ public:
     static void kfree(void* ptr);
 
     static uint64_t freePages() { return Buddy::m_freeSpace / MemoryLayout::PAGE_SIZE; }
+    static uint64_t totalPages() {
+        return (MemoryLayout::KERNEL_END - MemoryLayout::pageRoundUp(MemoryLayout::HEAP_START))
+            / MemoryLayout::PAGE_SIZE;
+    }
 
 private:
     static constexpr uint32_t SMB_START_POW = 5;

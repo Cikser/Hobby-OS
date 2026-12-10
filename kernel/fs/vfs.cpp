@@ -7,6 +7,7 @@
 #include "../proc/process/process.h"
 #include "path_utils.h"
 #include "devfs/devfs.h"
+#include "procfs/procfs.h"
 
 MountPoint* VFS::s_mounts = nullptr;
 VfsMount* VFS::s_rootFs = nullptr;
@@ -15,16 +16,20 @@ uint32_t VFS::s_nextMountId = 0;
 
 void VFS::init() {
     mount("/", new Ext2Mount());
-    
-    VfsInode* dev = resolvePath("/dev");
-    if (dev)
-        putInode(dev, dev->inodeNum());
-    else if (mkdir("/dev") != 0)
-        Console::kprintf("VFS: failed to create /dev\n");
-
-    if (mount("/dev", new DevFs()) != 0)
-        Console::kprintf("VFS: failed to mount devfs on /dev\n");
+    mountAtBoot("/dev", new DevFs());
+    mountAtBoot("/proc", new ProcFs());
     Console::kprintf("VFS initialized\n");
+}
+
+void VFS::mountAtBoot(const char* path, VfsMount* fs) {
+    VfsInode* target = resolvePath(path);
+    if (target)
+        putInode(target, target->inodeNum());
+    else if (mkdir(path) != 0)
+        Console::kprintf("VFS: failed to create %s\n", path);
+
+    if (mount(path, fs) != 0)
+        Console::kprintf("VFS: failed to mount %s\n", path);
 }
 
 int VFS::mount(const char* path, VfsMount* fs) {
@@ -389,6 +394,7 @@ VfsInode* VFS::resolvePath(const char* path, bool followFinal, int depth) {
     }
 
     while (*p != '\0') {
+        const char* compStart = p;
         uint64_t len = 0;
         while (*p != '\0' && *p != '/' && len < PATH_MAX)
             component[len++] = *p++;
@@ -447,8 +453,8 @@ VfsInode* VFS::resolvePath(const char* path, bool followFinal, int depth) {
             if (linkBuf[0] == '/') {
                 targetPath = kstrdup(linkBuf, PATH_MAX);
             } else {
-                const char* lastSlash = findLastSlash(absolutePath);
-                uint64_t dirLen = (lastSlash && lastSlash != absolutePath) ? (lastSlash - absolutePath) : 1;
+                const char* linkSlash = compStart - 1;
+                uint64_t dirLen = (linkSlash > absolutePath) ? (uint64_t)(linkSlash - absolutePath) : 1;
 
                 targetPath = (char*)MemoryAllocator::kmalloc(dirLen + 1 + n + 1);
                 if (targetPath) {

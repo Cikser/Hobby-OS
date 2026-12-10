@@ -30,6 +30,7 @@ private:
     static VfsInode* resolvePath(const char* path, bool followFinal = true, int depth = 0);
     static VfsInode* resolveParent(const char* path, const char** outName);
 
+    static void mountAtBoot(const char* path, VfsMount* fs);
     static MountPoint* findMount(const char* absPath, const char** rel);
     static bool isMountPoint(const char* absPath);
 

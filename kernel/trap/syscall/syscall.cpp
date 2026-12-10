@@ -90,6 +90,7 @@ void SyscallHandler::handle(TrapFrame* tf) {
     case SYS_FACCESSAT: tf->a0 = sys_faccessat(tf); break;
     case SYS_UTIMENSAT: tf->a0 = sys_utimensat(tf); break;
     case SYS_RENAMEAT2: tf->a0 = sys_renameat2(tf); break;
+    case SYS_SYSINFO: tf->a0 = sys_sysinfo(tf); break;
     default:
         Console::kprintf("unknown syscall: %d\n", tf->a7);
         tf->a0 = -38;
@@ -583,6 +584,45 @@ uint64_t SyscallHandler::sys_uname(TrapFrame* tf) {
     return 0;
 }
 
+struct linux_sysinfo {
+    int64_t uptime;
+    uint64_t loads[3];
+    uint64_t totalram;
+    uint64_t freeram;
+    uint64_t sharedram;
+    uint64_t bufferram;
+    uint64_t totalswap;
+    uint64_t freeswap;
+    uint16_t procs;
+    uint16_t pad;
+    uint64_t totalhigh;
+    uint64_t freehigh;
+    uint32_t mem_unit;
+};
+
+static_assert(sizeof(linux_sysinfo) == 112, "struct sysinfo layout mismatch");
+
+uint64_t SyscallHandler::sys_sysinfo(TrapFrame* tf) {
+    auto* info = (linux_sysinfo*)tf->a0;
+    if (!info) return (uint64_t)-LINUX_EFAULT;
+
+    if (!PCB::runningProcess()->checkOperation((uint64_t)info, sizeof(linux_sysinfo), SegmentDesc::SEG_W))
+        return (uint64_t)-LINUX_EFAULT;
+
+    linux_sysinfo k;
+    memset(&k, 0, sizeof(k));
+    k.uptime = (int64_t)(TrapHandler::getTicks() / 1000);
+    k.totalram = MemoryAllocator::totalPages();
+    k.freeram = MemoryAllocator::freePages();
+    k.procs = (uint16_t)Process::count();
+    k.mem_unit = MemoryLayout::PAGE_SIZE;
+
+    RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
+    memcpy(info, &k, sizeof(k));
+    RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+    return 0;
+}
+
 uint64_t SyscallHandler::sys_getuid(TrapFrame* tf) {
     return 0;
 }
@@ -738,7 +778,7 @@ uint64_t SyscallHandler::sys_newfstatat(TrapFrame* tf) {
         AutoPath path(copyPathFromUser(pathAddr));
         if (!path.valid()) return (uint64_t)-LINUX_EFAULT;
 
-        inode = VFS::resolvePath(path);
+        inode = VFS::resolvePath(path, !(flags & AT_SYMLINK_NOFOLLOW));
     }
 
     if (!inode) return (uint64_t)-LINUX_ENOENT;
@@ -833,8 +873,7 @@ uint64_t SyscallHandler::sys_readlinkat(TrapFrame* tf) {
     if (!PCB::runningProcess()->checkOperation(buf, bufsize, SegmentDesc::SEG_W))
         return (uint64_t)-1;
 
-    if (strcmp((const char*)path, "/proc/self/exe") == 0 ||
-        strcmp((const char*)path, "/proc/self/fd/0") == 0) {
+    if (strcmp((const char*)path, "/proc/self/fd/0") == 0) {
         const char* fake = "/bin/init";
         uint64_t len = 0;
         while (fake[len]) len++;
@@ -1528,7 +1567,7 @@ uint64_t SyscallHandler::sys_statx(TrapFrame* tf) {
     AutoPath path(copyPathFromUser(pathAddr));
     if (!path.valid()) return (uint64_t)-14;
 
-    inode = VFS::resolvePath(path);
+    inode = VFS::resolvePath(path, !(flags & AT_SYMLINK_NOFOLLOW));
     if (!inode) return (uint64_t)-2;
 
     InodeStat ist;

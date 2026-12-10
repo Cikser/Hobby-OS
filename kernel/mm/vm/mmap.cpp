@@ -378,3 +378,10 @@ bool Mmap::checkOperation(uint64_t va_start, uint64_t va_end, uint32_t op) const
     }
     return true;
 }
+
+uint64_t Mmap::totalSize() const {
+    uint64_t total = 0;
+    for (MmapRegion* r = m_head; r; r = r->next)
+        total += r->vaEnd - r->vaStart;
+    return total;
+}

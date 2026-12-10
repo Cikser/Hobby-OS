@@ -10,6 +10,20 @@
 
 class Thread;
 
+struct ProcInfo {
+    pid_t pid;
+    pid_t ppid;
+    pid_t pgid;
+    pid_t sid;
+    char state;
+    uint32_t threads;
+    uint64_t utime;
+    uint64_t stime;
+    uint64_t startTime;
+    uint64_t vsize;
+    char comm[16];
+};
+
 class Process : public PCB {
 public:
     ~Process() override;
@@ -83,6 +97,15 @@ public:
     uint32_t setUmask(uint32_t mask);
 
     static Process* findByPid(pid_t pid);
+    static bool exists(pid_t pid);
+    static bool snapshot(pid_t pid, ProcInfo* out);
+    static int copyCmdline(pid_t pid, char* buf, uint64_t len);
+    static int copyExePath(pid_t pid, char* buf, uint64_t len);
+    static pid_t pidAt(uint32_t index); 
+    static uint32_t count(uint32_t* running = nullptr);
+
+    void accountTick(bool user) { if (user) m_utime++; else m_stime++; }
+
     static void signalProcessGroup(pid_t pgid, int signum);
     void notifyStopped(int signum);
     void wakeStoppedThreads();
@@ -104,6 +127,9 @@ private:
     static Process* findProcess(pid_t pid);
     uint64_t setupInitialStack(const char* path, const ElfLoadInfo& elfInfo, uint8_t* randomBytes16,
                                 char* argv[], char* evnp[]) const;
+    void setExecInfo(const char* path, char* argv[]);
+    void copyExecInfo(const Process* parent);
+    void freeExecInfo();
 
     Thread* m_threads;
     Process* m_parent;
@@ -126,11 +152,20 @@ private:
     uint32_t m_umask;
     Process* m_allNext;
 
+    char m_comm[16] = {};
+    char* m_cmdline = nullptr;
+    uint32_t m_cmdlineLen = 0;
+    char* m_exePath = nullptr;
+    uint64_t m_utime = 0;
+    uint64_t m_stime = 0;
+    uint64_t m_startTime = 0;
+
     static Process* s_allHead;
     static Lock s_allLock;
 
     static void registerProcess(Process* p);
     static void unregisterProcess(Process* p);
+    static Process* findLocked(pid_t pid);
 };
 
 static constexpr uint64_t CSIGNAL = 0xFF;

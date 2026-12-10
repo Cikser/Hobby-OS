@@ -3,6 +3,12 @@
 
 #include "trapframe.h"
 
+struct CpuTicks {
+    uint64_t user;
+    uint64_t system;
+    uint64_t idle;
+};
+
 class TrapHandler {
 public:
     static void init();
@@ -10,11 +16,15 @@ public:
     static void timerTrap();
 
     static time_t getTicks() { return s_ticks; };
+    static CpuTicks cpuTicks() { return s_cpuTicks; }
 
 private:
     static void handleTrap(TrapFrame* trapFrame);
 
     static time_t s_ticks;
+    static CpuTicks s_cpuTicks;
+
+    static void accountTick(bool fromUser);
 
     static constexpr uint64_t SYSCALL = 0x8;
     static constexpr uint64_t PF_INSTRUCTION = 0xC;

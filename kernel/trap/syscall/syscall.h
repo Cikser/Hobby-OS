@@ -61,6 +61,7 @@ enum Syscall {
     SYS_GETGID = 176,
     SYS_GETEGID = 177,
     SYS_GETTID = 178,
+    SYS_SYSINFO = 179,
     SYS_BRK = 214,
     SYS_MUNMAP = 215,
     SYS_CLONE = 220,
@@ -152,6 +153,7 @@ private:
     static uint64_t sys_faccessat(TrapFrame* tf);
     static uint64_t sys_utimensat(TrapFrame* tf);
     static uint64_t sys_renameat2(TrapFrame* tf);
+    static uint64_t sys_sysinfo(TrapFrame* tf);
 };
 
 #endif

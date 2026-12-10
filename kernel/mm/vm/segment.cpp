@@ -114,3 +114,11 @@ bool SegmentTable::checkOperation(uint64_t va_start, uint64_t va_end, uint32_t o
     }
     return true;
 }
+
+uint64_t SegmentTable::totalSize() const {
+    const SegmentDesc* segs[] = { m_text, m_roData, m_data, m_bss, m_heap, m_stack };
+    uint64_t total = 0;
+    for (const SegmentDesc* d : segs)
+        if (d) total += d->size();
+    return total;
+}

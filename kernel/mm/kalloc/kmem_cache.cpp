@@ -22,6 +22,7 @@ void* MemCache::alloc() {
         }
         m_partial = m_empty;
         m_empty = m_empty->next;
+        m_partial->next = nullptr;
     }
     ret = m_partial->getSlot();
     if (m_partial->full()) {

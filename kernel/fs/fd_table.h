@@ -8,7 +8,7 @@
 
 class FdTable {
 public:
-    static constexpr int MAX_FDS = 16;
+    static constexpr int MAX_FDS = 64;
 
     FdTable();
     FdTable* clone() const;

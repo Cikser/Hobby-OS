@@ -19,5 +19,8 @@ test.elf: test.c
 shell.elf: ../shell/shell
 	@cp ../shell/shell shell.elf
 
+tcc.elf: ../tcc/build/target/tcc
+	@cp ../tcc/build/target/tcc tcc.elf
+
 clean:
 	rm -f *.o *.elf

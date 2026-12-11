@@ -58,7 +58,8 @@ disasm: $(TARGET)
 	@$(OBJDUMP) -d $< > $(DISASM_FILE)
 
 BUSYBOX_CMDS := ls cat echo mkdir rm rmdir touch pwd true false cp mv stat chmod kill sleep time grep head tail wc sort uniq tr cut cmp ln readlink tee xargs find sed awk diff nl dirname basename env printenv timeout nohup tar gzip gunzip printf ps top free uptime pgrep pkill pidof killall pstree
-$(DISK_IMG):  user/test.elf user/shell.elf
+TCC_ROOT := tcc/usr
+$(DISK_IMG):  user/test.elf user/shell.elf user/tcc.elf $(TCC_ROOT)/lib/tcc/libtcc1.a
 	@echo "Creating disk image: $(DISK_IMG) ($(DISK_SIZE_MB) MB)"
 	@rm -rf $(BUILD_DIR)/kfs_root
 	@mkdir -p $(BUILD_DIR)/kfs_root/subdir
@@ -69,6 +70,9 @@ $(DISK_IMG):  user/test.elf user/shell.elf
 	@python3 -c "print('x' * 5000, end='')" > $(BUILD_DIR)/kfs_root/large.txt
 	@cp user/test.elf $(BUILD_DIR)/kfs_root/bin/kernel_test
 	@cp user/shell.elf $(BUILD_DIR)/kfs_root/bin/sh
+	@cp user/tcc.elf $(BUILD_DIR)/kfs_root/bin/tcc
+	@mkdir -p $(BUILD_DIR)/kfs_root/usr
+	@cp -r $(TCC_ROOT)/include $(TCC_ROOT)/lib $(TCC_ROOT)/share $(BUILD_DIR)/kfs_root/usr/
 	@# Pravljenje busybox i applet symlink-ova ka /bin/sh
 	@ln -s sh $(BUILD_DIR)/kfs_root/bin/busybox
 	@for cmd in $(BUSYBOX_CMDS); do \
@@ -76,13 +80,20 @@ $(DISK_IMG):  user/test.elf user/shell.elf
 	done
 	@dd if=/dev/zero of=$(DISK_IMG) bs=1K count=$(DISK_BLOCKS_1K) 2>/dev/null
 	@mkfs.ext2 -F -b 1024 -d $(BUILD_DIR)/kfs_root -L "kfs" $(DISK_IMG) >/dev/null
-	@echo "Disk image ready with BusyBox symlinks"
+	@echo "Disk image ready with BusyBox symlinks and tcc"
 
 user/shell.elf: 
 	@$(MAKE) -C user shell.elf
 
 user/test.elf:
 	@$(MAKE) -C user test.elf
+
+user/tcc.elf:
+	@$(MAKE) -C user tcc.elf
+
+$(TCC_ROOT)/lib/tcc/libtcc1.a:
+	@echo "tcc sysroot not found in $(TCC_ROOT), run: ./scripts/install_tcc.sh"
+	@false
 
 disk-img: $(DISK_IMG)
 

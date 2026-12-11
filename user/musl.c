@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -4208,6 +4209,611 @@ static void test_procfs(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  tty helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static volatile int g_tty_sig;
+
+static void handler_tty_sig(int sig) {
+    g_tty_sig = sig;
+}
+
+static void tty_inject(int fd, const char* s) {
+    while (*s) {
+        ioctl(fd, TIOCSTI, s);
+        s++;
+    }
+}
+
+static int tty_pending(int fd) {
+    int n = -1;
+    ioctl(fd, FIONREAD, &n);
+    return n;
+}
+
+static long tty_elapsed_ms(struct timespec* from) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - from->tv_sec) * 1000L + (now.tv_nsec - from->tv_nsec) / 1000000L;
+}
+
+static int tty_open(struct termios* saved) {
+    int fd = open("/dev/tty", O_RDWR);
+    if (fd < 0) return -1;
+
+    struct termios t;
+    tcgetattr(fd, saved);
+    t = *saved;
+    t.c_lflag &= ~ECHO;
+    tcsetattr(fd, TCSAFLUSH, &t);
+    return fd;
+}
+
+static void tty_close(int fd, const struct termios* saved) {
+    tcsetattr(fd, TCSAFLUSH, saved);
+    close(fd);
+}
+
+static void tty_raw(int fd, const struct termios* saved, int vmin, int vtime) {
+    struct termios t = *saved;
+    t.c_lflag &= ~(ECHO | ICANON);
+    t.c_cc[VMIN] = vmin;
+    t.c_cc[VTIME] = vtime;
+    tcsetattr(fd, TCSAFLUSH, &t);
+}
+
+static int tty_run_foreground(int fd, int (*body)(int)) {
+    pid_t shell_pgrp = getpgrp();
+    pid_t child = fork();
+    if (child == 0) {
+        int before = g_fail;
+        if (setpgid(0, 0) != 0) _exit(255);
+        signal(SIGTTOU, SIG_IGN);
+        if (tcsetpgrp(fd, getpgrp()) != 0) _exit(254);
+        signal(SIGTTOU, SIG_DFL);
+
+        body(fd);
+
+        if (tcsetpgrp(fd, shell_pgrp) != 0) _exit(253);
+        _exit(g_fail - before);
+    }
+
+    int status = 0;
+    pid_t w = waitpid(child, &status, 0);
+    if (w != child || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+/* ------------------------------------------------------------------ */
+/*  97. tty termios defaults                                          */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_termios(void) {
+    section("97. tty termios defaults");
+
+    int fd = open("/dev/tty", O_RDWR);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    struct termios saved, t;
+
+    check(isatty(fd), "isatty on /dev/tty");
+    check(tcgetattr(fd, &saved) == 0, "tcgetattr succeeds");
+    check((saved.c_lflag & (ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN)) ==
+          (ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN), "default c_lflag");
+    check((saved.c_iflag & (ICRNL | IXON)) == (ICRNL | IXON), "default c_iflag");
+    check((saved.c_oflag & (OPOST | ONLCR)) == (OPOST | ONLCR), "default c_oflag");
+    check(saved.c_cc[VINTR] == 3 && saved.c_cc[VERASE] == 127 && saved.c_cc[VEOF] == 4 &&
+          saved.c_cc[VKILL] == 21 && saved.c_cc[VWERASE] == 23 && saved.c_cc[VLNEXT] == 22,
+          "default control characters");
+
+    int rf = open("/readme.txt", O_RDONLY);
+    if (rf >= 0) {
+        errno = 0;
+        check(ioctl(rf, TCGETS, &t) == -1 && errno == ENOTTY, "TCGETS on regular file is ENOTTY");
+        check(!isatty(rf), "isatty on regular file is false");
+        close(rf);
+    }
+
+    t = saved;
+    t.c_lflag &= ~ECHO;
+    check(tcsetattr(fd, TCSANOW, &t) == 0, "tcsetattr disables ECHO");
+    check(tcgetattr(fd, &t) == 0 && !(t.c_lflag & ECHO) && (t.c_lflag & ICANON), "tcgetattr returns what was set");
+
+    tty_close(fd, &saved);
+
+    fd = open("/dev/tty", O_RDWR);
+    check(fd >= 0 && tcgetattr(fd, &t) == 0 && t.c_lflag == saved.c_lflag, "terminal settings restored");
+    close(fd);
+}
+/* ------------------------------------------------------------------ */
+/*  98. tty canonical editing                                         */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_canonical(void) {
+    section("98. tty canonical editing");
+
+    struct termios saved;
+    char buf[64];
+    int r;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    tty_inject(fd, "hello\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 6 && memcmp(buf, "hello\n", 6) == 0, "canonical read returns a line, ICRNL maps CR to NL");
+
+    tty_inject(fd, "abx\x7f" "c\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 4 && memcmp(buf, "abc\n", 4) == 0, "VERASE removes the previous character");
+
+    tty_inject(fd, "\x7f\x7f" "ok\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 3 && memcmp(buf, "ok\n", 3) == 0, "VERASE on an empty line does nothing");
+
+    tty_inject(fd, "junk\x15" "ok\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 3 && memcmp(buf, "ok\n", 3) == 0, "VKILL discards the whole line");
+
+    tty_inject(fd, "foo bar\x17" "baz\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 8 && memcmp(buf, "foo baz\n", 8) == 0, "VWERASE removes the previous word");
+
+    tty_inject(fd, "a\x16\x03" "b\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 4 && memcmp(buf, "a\x03" "b\n", 4) == 0, "VLNEXT quotes the next character");
+
+    tty_inject(fd, "hello\r");
+    r = read(fd, buf, 2);
+    check(r == 2 && memcmp(buf, "he", 2) == 0, "short canonical read returns part of the line");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 4 && memcmp(buf, "llo\n", 4) == 0, "rest of the line is read next");
+
+    tty_inject(fd, "a\rb\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 2 && memcmp(buf, "a\n", 2) == 0, "canonical read stops at the end of the first line");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 2 && memcmp(buf, "b\n", 2) == 0, "second line is read separately");
+
+    tty_inject(fd, "abc\x04");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 3 && memcmp(buf, "abc", 3) == 0, "VEOF terminates a partial line without a newline");
+    tty_inject(fd, "\x04");
+    check(read(fd, buf, sizeof(buf)) == 0, "VEOF on an empty line reads as end of file");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  99. tty input flags, FIONREAD, TCFLSH                             */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_input_flags(void) {
+    section("99. tty input flags, FIONREAD, TCFLSH");
+
+    struct termios saved, t;
+    char buf[64];
+    int r;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    tty_inject(fd, "abc");
+    check(tty_pending(fd) == 0, "FIONREAD ignores an unterminated line in canonical mode");
+    tty_inject(fd, "\r");
+    check(tty_pending(fd) == 4, "FIONREAD counts a completed line");
+    tcflush(fd, TCIFLUSH);
+    check(tty_pending(fd) == 0, "TCFLSH discards pending input");
+
+    tcgetattr(fd, &t);
+    t.c_iflag &= ~ICRNL;
+    tcsetattr(fd, TCSANOW, &t);
+    tty_inject(fd, "x\r\n");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 3 && memcmp(buf, "x\r\n", 3) == 0, "without ICRNL a CR is ordinary data");
+
+    t.c_iflag |= IGNCR;
+    tcsetattr(fd, TCSANOW, &t);
+    tty_inject(fd, "x\r\n");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 2 && memcmp(buf, "x\n", 2) == 0, "IGNCR drops CR");
+
+    t.c_iflag = saved.c_iflag;
+    tcsetattr(fd, TCSANOW, &t);
+    tty_inject(fd, "xy");
+    t.c_lflag &= ~ICANON;
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    tcsetattr(fd, TCSANOW, &t);
+    check(tty_pending(fd) == 2, "switching to non-canonical makes a partial line readable");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 2 && memcmp(buf, "xy", 2) == 0, "partial line is delivered after the mode switch");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  100. tty non-canonical VMIN / VTIME                               */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_vmin_vtime(void) {
+    section("100. tty non-canonical VMIN / VTIME");
+
+    struct termios saved;
+    struct timespec t0;
+    char buf[64];
+    int r;
+    long ms;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    tty_raw(fd, &saved, 1, 0);
+    tty_inject(fd, "xyz");
+    r = read(fd, buf, 2);
+    check(r == 2, "VMIN=1 read is limited by the buffer size");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 1 && buf[0] == 'z', "VMIN=1 read returns what is available");
+
+    tty_raw(fd, &saved, 3, 0);
+    tty_inject(fd, "ab");
+    check(tty_pending(fd) == 2, "FIONREAD counts bytes in non-canonical mode");
+    tty_inject(fd, "cde");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 5 && memcmp(buf, "abcde", 5) == 0, "VMIN=3 read returns everything available once VMIN is met");
+
+    tty_raw(fd, &saved, 0, 0);
+    check(read(fd, buf, sizeof(buf)) == 0, "VMIN=0 VTIME=0 read returns 0 without data");
+    tty_inject(fd, "q");
+    check(read(fd, buf, sizeof(buf)) == 1 && buf[0] == 'q', "VMIN=0 VTIME=0 read returns available data");
+
+    tty_raw(fd, &saved, 0, 3);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    r = read(fd, buf, sizeof(buf));
+    ms = tty_elapsed_ms(&t0);
+    check(r == 0 && ms >= 250 && ms < 2000, "VMIN=0 VTIME=3 read times out after 300ms");
+    tty_inject(fd, "w");
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    r = read(fd, buf, sizeof(buf));
+    check(r == 1 && tty_elapsed_ms(&t0) < 200, "VMIN=0 VTIME=3 read returns at once when data is there");
+
+    tty_raw(fd, &saved, 5, 3);
+    tty_inject(fd, "ab");
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    r = read(fd, buf, sizeof(buf));
+    ms = tty_elapsed_ms(&t0);
+    check(r == 2 && ms >= 250 && ms < 2000, "VMIN=5 VTIME=3 read returns after the inter-byte timeout");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  101. tty O_NONBLOCK and XON/XOFF                                  */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_nonblock_flow(void) {
+    section("101. tty O_NONBLOCK and XON/XOFF");
+
+    struct termios saved, t;
+    char buf[64];
+    int r;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    tty_raw(fd, &saved, 1, 0);
+    int flags = fcntl(fd, F_GETFL);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    errno = 0;
+    check(read(fd, buf, sizeof(buf)) == -1 && errno == EAGAIN, "O_NONBLOCK read without data is EAGAIN");
+    tty_inject(fd, "n");
+    check(read(fd, buf, sizeof(buf)) == 1, "O_NONBLOCK read with data succeeds");
+
+    tty_inject(fd, "\x13");
+    errno = 0;
+    r = write(fd, "", 0);
+    int stopped_errno = errno;
+    tty_inject(fd, "\x11");
+    check(r == -1 && stopped_errno == EAGAIN, "VSTOP stops output");
+    check(write(fd, "", 0) == 0, "VSTART resumes output");
+
+    tcgetattr(fd, &t);
+    t.c_iflag &= ~IXON;
+    tcsetattr(fd, TCSANOW, &t);
+    tty_inject(fd, "\x13");
+    check(write(fd, "", 0) == 0 && tty_pending(fd) == 1, "without IXON VSTOP is ordinary input");
+
+    fcntl(fd, F_SETFL, flags);
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  102. tty signal characters                                        */
+/* ------------------------------------------------------------------ */
+
+static int tty_signal_body(int fd) {
+    struct termios saved, t;
+    struct sigaction sa;
+    char buf[64];
+    int r;
+
+    tcgetattr(fd, &saved);
+    tty_raw(fd, &saved, 1, 0);
+    tcgetattr(fd, &t);
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler_tty_sig;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGQUIT, &sa, NULL);
+    sigaction(SIGTSTP, &sa, NULL);
+
+    g_tty_sig = 0;
+    tty_inject(fd, "\x03");
+    check(g_tty_sig == SIGINT, "VINTR sends SIGINT to the foreground group");
+    g_tty_sig = 0;
+    tty_inject(fd, "\x1c");
+    check(g_tty_sig == SIGQUIT, "VQUIT sends SIGQUIT");
+    g_tty_sig = 0;
+    tty_inject(fd, "\x1a");
+    check(g_tty_sig == SIGTSTP, "VSUSP sends SIGTSTP");
+
+    tty_inject(fd, "abc\x03");
+    check(tty_pending(fd) == 0, "signal characters flush pending input");
+
+    t.c_lflag |= NOFLSH;
+    tcsetattr(fd, TCSANOW, &t);
+    tty_inject(fd, "abc\x03");
+    check(tty_pending(fd) == 3, "NOFLSH keeps pending input");
+    tcflush(fd, TCIFLUSH);
+
+    t.c_lflag &= ~(ISIG | NOFLSH);
+    tcsetattr(fd, TCSANOW, &t);
+    g_tty_sig = 0;
+    tty_inject(fd, "\x03");
+    r = read(fd, buf, sizeof(buf));
+    check(g_tty_sig == 0 && r == 1 && buf[0] == 3, "without ISIG the INTR character is ordinary input");
+
+    tcsetattr(fd, TCSAFLUSH, &saved);
+    return 0;
+}
+
+static void test_tty_signal_chars(void) {
+    section("102. tty signal characters");
+
+    struct termios saved;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    pid_t shell_pgrp = getpgrp();
+    check(tty_run_foreground(fd, tty_signal_body) == 0, "signal character checks in a foreground group");
+    check(tcgetpgrp(fd) == shell_pgrp, "terminal handed back to the original group");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  103. tty window size                                              */
+/* ------------------------------------------------------------------ */
+
+static int tty_winsize_body(int fd) {
+    struct sigaction sa;
+    struct winsize ws, old;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler_tty_sig;
+    sigaction(SIGWINCH, &sa, NULL);
+
+    check(ioctl(fd, TIOCGWINSZ, &old) == 0 && old.ws_row == 24 && old.ws_col == 80, "default window size is 24x80");
+    ws = old;
+    ws.ws_row = 40;
+    ws.ws_col = 132;
+    g_tty_sig = 0;
+    check(ioctl(fd, TIOCSWINSZ, &ws) == 0, "TIOCSWINSZ succeeds");
+    check(g_tty_sig == SIGWINCH, "a size change sends SIGWINCH");
+    memset(&ws, 0, sizeof(ws));
+    check(ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_row == 40 && ws.ws_col == 132, "TIOCGWINSZ returns the new size");
+    g_tty_sig = 0;
+    ioctl(fd, TIOCSWINSZ, &ws);
+    check(g_tty_sig == 0, "an unchanged size sends no signal");
+    ioctl(fd, TIOCSWINSZ, &old);
+    return 0;
+}
+
+static void test_tty_winsize(void) {
+    section("103. tty window size");
+
+    struct termios saved;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    check(tty_run_foreground(fd, tty_winsize_body) == 0, "window size checks in a foreground group");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  104. tty background job control                                   */
+/* ------------------------------------------------------------------ */
+
+static int tty_background_child(int fd) {
+    int mask = 0;
+    char c;
+    struct termios t;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler_tty_sig;
+
+    if (setpgid(0, 0) != 0) return 0;
+
+    signal(SIGTTIN, SIG_IGN);
+    errno = 0;
+    if (read(fd, &c, 1) == -1 && errno == EIO) mask |= 1;
+
+    sigaction(SIGTTIN, &sa, NULL);
+    g_tty_sig = 0;
+    errno = 0;
+    if (read(fd, &c, 1) == -1 && errno == EINTR && g_tty_sig == SIGTTIN) mask |= 2;
+
+    signal(SIGTTOU, SIG_IGN);
+    if (write(fd, "\0", 1) == 1) mask |= 4;
+
+    sigaction(SIGTTOU, &sa, NULL);
+    g_tty_sig = 0;
+    errno = 0;
+    if (write(fd, "\0", 1) == -1 && errno == EINTR && g_tty_sig == SIGTTOU) mask |= 8;
+
+    tcgetattr(fd, &t);
+    g_tty_sig = 0;
+    errno = 0;
+    if (tcsetattr(fd, TCSANOW, &t) == -1 && errno == EINTR && g_tty_sig == SIGTTOU) mask |= 16;
+
+    signal(SIGTTOU, SIG_IGN);
+    if (tcsetattr(fd, TCSANOW, &t) == 0) mask |= 32;
+
+    if (tcsetpgrp(fd, getpgrp()) == 0) mask |= 64;
+    if (tcgetpgrp(fd) == getpgrp()) mask |= 128;
+
+    return mask;
+}
+
+static void test_tty_background(void) {
+    section("104. tty background job control");
+
+    struct termios saved, t;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    pid_t shell_pgrp = getpgrp();
+    t = saved;
+    t.c_lflag &= ~ECHO;
+    t.c_lflag |= TOSTOP;
+    tcsetattr(fd, TCSAFLUSH, &t);
+
+    signal(SIGTTOU, SIG_IGN);
+    pid_t child = fork();
+    if (child == 0) _exit(tty_background_child(fd));
+    int status = 0;
+    pid_t w = waitpid(child, &status, 0);
+    check(w == child && WIFEXITED(status), "background child ran to completion");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 1), "background read with SIGTTIN ignored is EIO");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 2), "background read with SIGTTIN caught is EINTR");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 4), "background write with SIGTTOU ignored succeeds under TOSTOP");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 8), "background write with SIGTTOU caught is EINTR under TOSTOP");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 16), "background tcsetattr with SIGTTOU caught is EINTR");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 32), "background tcsetattr with SIGTTOU ignored succeeds");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 64), "background tcsetpgrp with SIGTTOU ignored succeeds");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 128), "tcgetpgrp returns the group set by tcsetpgrp");
+    check(tcgetpgrp(fd) == child, "terminal now belongs to the child's group");
+
+    check(tcsetpgrp(fd, shell_pgrp) == 0, "shell-style tcsetpgrp takes the terminal back");
+    signal(SIGTTOU, SIG_DFL);
+    check(tcgetpgrp(fd) == shell_pgrp, "foreground group is ours again");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  105. tty sessions and controlling terminal                        */
+/* ------------------------------------------------------------------ */
+
+static int tty_session_child(int fd) {
+    int mask = 0;
+    int value;
+    char c;
+    struct termios t;
+
+    if (setsid() < 0) return 0;
+
+    errno = 0;
+    if (ioctl(fd, TIOCGPGRP, &value) == -1 && errno == ENOTTY) mask |= 1;
+    errno = 0;
+    if (ioctl(fd, TIOCGSID, &value) == -1 && errno == ENOTTY) mask |= 2;
+    errno = 0;
+    if (ioctl(fd, TIOCSCTTY, 0) == -1 && errno == EPERM) mask |= 4;
+
+    tcgetattr(fd, &t);
+    t.c_lflag &= ~ICANON;
+    t.c_cc[VMIN] = 0;
+    t.c_cc[VTIME] = 0;
+    if (tcsetattr(fd, TCSANOW, &t) == 0) mask |= 8;
+    if (read(fd, &c, 1) == 0) mask |= 16;
+
+    return mask;
+}
+
+static void test_tty_session(void) {
+    section("105. tty sessions and controlling terminal");
+
+    struct termios saved;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    pid_t child = fork();
+    if (child == 0) _exit(tty_session_child(fd));
+    int status = 0;
+    pid_t w = waitpid(child, &status, 0);
+    check(w == child && WIFEXITED(status) && WEXITSTATUS(status) == 31, "new session has no controlling terminal");
+    tcsetattr(fd, TCSAFLUSH, &saved);
+
+    int sid = -1;
+    check(ioctl(fd, TIOCGSID, &sid) == 0 && sid > 0, "TIOCGSID returns the session of the terminal");
+
+    errno = 0;
+    check(ioctl(fd, TIOCSCTTY, 0) == -1 && errno == EPERM, "TIOCSCTTY by a non session leader is EPERM");
+    errno = 0;
+    check(tcsetpgrp(fd, 0) == -1 && errno == EINVAL, "tcsetpgrp with pgrp 0 is EINVAL");
+    errno = 0;
+    check(tcsetpgrp(fd, 99999) == -1 && errno == EPERM, "tcsetpgrp to a group outside the session is EPERM");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  106. tty interrupted reads                                        */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_interrupted_read(void) {
+    section("106. tty interrupted reads");
+
+    struct termios saved;
+    struct sigaction sa;
+    char buf[64];
+    int r;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler_tty_sig;
+    sigaction(SIGUSR1, &sa, NULL);
+
+    pid_t child = fork();
+    if (child == 0) {
+        struct timespec ts = { 0, 200 * 1000000L };
+        nanosleep(&ts, NULL);
+        kill(getppid(), SIGUSR1);
+        _exit(0);
+    }
+    g_tty_sig = 0;
+    errno = 0;
+    r = read(fd, buf, sizeof(buf));
+    check(r == -1 && errno == EINTR && g_tty_sig == SIGUSR1, "a signal interrupts a blocked canonical read");
+    waitpid(child, NULL, 0);
+
+    tty_raw(fd, &saved, 1, 0);
+    child = fork();
+    if (child == 0) {
+        struct timespec ts = { 0, 200 * 1000000L };
+        nanosleep(&ts, NULL);
+        kill(getppid(), SIGUSR1);
+        _exit(0);
+    }
+    g_tty_sig = 0;
+    errno = 0;
+    r = read(fd, buf, sizeof(buf));
+    check(r == -1 && errno == EINTR && g_tty_sig == SIGUSR1, "a signal interrupts a blocked non-canonical read");
+    waitpid(child, NULL, 0);
+
+    signal(SIGUSR1, SIG_DFL);
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
 /*  main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -4321,6 +4927,16 @@ int main(int argc, char** argv) {
     test_access();
     test_devfs();
     test_procfs();
+    test_tty_termios();
+    test_tty_canonical();
+    test_tty_input_flags();
+    test_tty_vmin_vtime();
+    test_tty_nonblock_flow();
+    test_tty_signal_chars();
+    test_tty_winsize();
+    test_tty_background();
+    test_tty_session();
+    test_tty_interrupted_read();
 
     print_summary();
     return 0;

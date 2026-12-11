@@ -29,7 +29,7 @@ int File::read(void* buf, uint64_t len) {
         return -11; // EAGAIN
 
     int n = m_inode->read(m_offset, buf, len);
-    if (n == -1) return -1;
+    if (n < 0) return n;
     m_offset += n;
     return n;
 }

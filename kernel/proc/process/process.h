@@ -107,6 +107,10 @@ public:
     void accountTick(bool user) { if (user) m_utime++; else m_stime++; }
 
     static void signalProcessGroup(pid_t pgid, int signum);
+    static bool orphanedPgrp(pid_t pgid);
+    static bool pgrpInSession(pid_t pgid, pid_t sid);
+    bool hasPendingSignal() const;
+    bool signalIgnored(int signum) const;
     void notifyStopped(int signum);
     void wakeStoppedThreads();
 

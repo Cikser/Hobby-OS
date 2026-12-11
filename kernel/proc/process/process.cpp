@@ -4,7 +4,6 @@
 #include "../../fs/path_utils.h"
 #include "../../hw/riscv.h"
 #include "../thread/thread.h"
-#include "../../io/console/uart_inode.h"
 #include "../../fs/vfs.h"
 #include "../../io/console/console.h"
 #include "../../mm/mem.h"
@@ -69,7 +68,7 @@ Process::Process(PMT* pmt, uint64_t entry, Process* parent, FdTable* fdTable) :
 
         m_fdTable = new FdTable();
         TTYInode* terminal = TTYInode::instance();
-        terminal->setForegroundPgid(m_pgid);
+        terminal->attach(m_sid, m_pgid);
         m_fdTable->alloc(new File(terminal, nullptr, File::O_RDWR));
         m_fdTable->alloc(new File(terminal, nullptr, File::O_RDWR));
         m_fdTable->alloc(new File(terminal, nullptr, File::O_RDWR));
@@ -791,6 +790,46 @@ void Process::signalProcessGroup(pid_t pgid, int signum) {
         }
     }
     s_allLock.release();
+}
+
+bool Process::orphanedPgrp(pid_t pgid) {
+    bool orphaned = true;
+    s_allLock.acquire();
+    for (Process* p = s_allHead; p; p = p->m_allNext) {
+        if (p->m_pgid != pgid) continue;
+        Process* parent = p->m_parent;
+        if (parent && parent->m_pgid != pgid && parent->m_sid == p->m_sid) {
+            orphaned = false;
+            break;
+        }
+    }
+    s_allLock.release();
+    return orphaned;
+}
+
+bool Process::pgrpInSession(pid_t pgid, pid_t sid) {
+    bool found = false;
+    s_allLock.acquire();
+    for (Process* p = s_allHead; p; p = p->m_allNext) {
+        if (p->m_pgid == pgid && p->m_sid == sid) {
+            found = true;
+            break;
+        }
+    }
+    s_allLock.release();
+    return found;
+}
+
+bool Process::hasPendingSignal() const {
+    return m_signalHandler && m_signalHandler->hasPending(PCB::running()->m_sigMask);
+}
+
+bool Process::signalIgnored(int signum) const {
+    if (PCB::running()->m_sigMask & sigBit(signum)) return true;
+
+    SignalAction action;
+    m_signalHandler->getAction(signum, &action);
+    return action.sa_handler == SIG_IGN;
 }
 
 int Process::setpgid(pid_t targetPid, pid_t pgid) {

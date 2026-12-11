@@ -4,12 +4,10 @@
 #include "../../types.h"
 #include "uart.h"
 #include "../../proc/sync/lock.h"
-#include "../../proc/sync/sem.h"
 
 class Console {
 
 public:
-    static char kgetc();
     static void kputc(char ch);
     static void panic(const char *s);
     static void kprintf(const char *fmt, ...);
@@ -30,19 +28,6 @@ private:
 
     static uint8_t readReg(uint32_t offset);
     static void writeReg(uint32_t offset, uint8_t value);
-
-    static constexpr uint32_t BUFFER_SIZE = 4096;
-    inline static char m_buffer[BUFFER_SIZE];
-    static uint32_t m_head, m_tail;
-
-    static Semaphore* m_sem;
-
-    static Semaphore* sem() {
-        if (!m_sem) {
-            m_sem = new Semaphore(0);
-        }
-        return m_sem;
-    }
 
     static Lock m_lock;
 };

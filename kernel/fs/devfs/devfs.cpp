@@ -1,6 +1,5 @@
 #include "devfs.h"
 #include "../../mm/mem.h"
-#include "../../io/console/uart_inode.h"
 #include "../../io/terminal/tty_inode.h"
 
 static constexpr uint32_t S_IFDIR = 0040000;
@@ -12,7 +11,7 @@ static constexpr uint8_t FT_CHRDEV = 3;
 DevFs::DevFs()
     : m_root(this, ROOT_INO, DevInode::Kind::Dir, 0, 0755),
       m_null(this, NULL_INO, DevInode::Kind::Null, makeDev(1, 3), 0666),
-      m_console(this, CONSOLE_INO, DevInode::Kind::Char, makeDev(5, 1), 0600, UartInode::instance()),
+      m_console(this, CONSOLE_INO, DevInode::Kind::Char, makeDev(5, 1), 0600, TTYInode::instance()),
       m_tty(this, TTY_INO, DevInode::Kind::Char, makeDev(5, 0), 0666, TTYInode::instance()),
       m_nodes{ { "null", &m_null }, { "console", &m_console }, { "tty", &m_tty } }
 {}
@@ -88,7 +87,7 @@ int DevInode::stat(InodeStat* out) {
 }
 
 int DevInode::ioctl(uint64_t req, void* argp) {
-    return m_backend ? m_backend->ioctl(req, argp) : -1;
+    return m_backend ? m_backend->ioctl(req, argp) : -25;
 }
 
 void DevInode::onOpen(uint32_t flags) {
@@ -97,4 +96,12 @@ void DevInode::onOpen(uint32_t flags) {
 
 void DevInode::onClose(uint32_t flags) {
     if (m_backend) m_backend->onClose(flags);
+}
+
+bool DevInode::canRead() {
+    return m_backend ? m_backend->canRead() : true;
+}
+
+bool DevInode::canWrite() {
+    return m_backend ? m_backend->canWrite() : true;
 }

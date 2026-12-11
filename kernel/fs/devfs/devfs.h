@@ -24,6 +24,8 @@ public:
     int ioctl(uint64_t req, void* argp) override;
     void onOpen(uint32_t flags) override;
     void onClose(uint32_t flags) override;
+    bool canRead() override;
+    bool canWrite() override;
     VfsMount* mount() const override;
 
 private:

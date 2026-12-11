@@ -1441,7 +1441,7 @@ uint64_t SyscallHandler::sys_ioctl(TrapFrame* tf) {
 
             ktermios kt;
             int r = file->ioctl(req, &kt);
-            if (r < 0) return (uint64_t)-25; // ENOTTY
+            if (r < 0) return (uint64_t)(int64_t)r;
 
             RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
             memcpy((void*)argAddr, &kt, sizeof(kt));
@@ -1461,7 +1461,7 @@ uint64_t SyscallHandler::sys_ioctl(TrapFrame* tf) {
             RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
 
             int r = file->ioctl(req, &kt);
-            return r < 0 ? (uint64_t)-25 : 0;
+            return r < 0 ? (uint64_t)(int64_t)r : 0;
         }
 
         case TIOCGWINSZ: {
@@ -1470,7 +1470,7 @@ uint64_t SyscallHandler::sys_ioctl(TrapFrame* tf) {
 
             kwinsize ws;
             int r = file->ioctl(req, &ws);
-            if (r < 0) return (uint64_t)-25;
+            if (r < 0) return (uint64_t)(int64_t)r;
 
             RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
             memcpy((void*)argAddr, &ws, sizeof(ws));
@@ -1478,16 +1478,32 @@ uint64_t SyscallHandler::sys_ioctl(TrapFrame* tf) {
             return 0;
         }
 
-        case TIOCGPGRP: {
+        case TIOCSWINSZ: {
+            if (!PCB::runningProcess()->checkOperation(argAddr, sizeof(kwinsize), SegmentDesc::SEG_R))
+                return (uint64_t)-14;
+
+            kwinsize ws;
+            RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
+            memcpy(&ws, (void*)argAddr, sizeof(ws));
+            RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+
+            int r = file->ioctl(req, &ws);
+            return r < 0 ? (uint64_t)(int64_t)r : 0;
+        }
+
+        case TIOCGPGRP:
+        case TIOCGSID:
+        case TIOCOUTQ:
+        case FIONREAD: {
             if (!PCB::runningProcess()->checkOperation(argAddr, sizeof(int), SegmentDesc::SEG_W))
                 return (uint64_t)-14;
 
-            int pgrp;
-            int r = file->ioctl(req, &pgrp);
-            if (r < 0) return (uint64_t)-25;
+            int value;
+            int r = file->ioctl(req, &value);
+            if (r < 0) return (uint64_t)(int64_t)r;
 
             RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
-            memcpy((void*)argAddr, &pgrp, sizeof(pgrp));
+            memcpy((void*)argAddr, &value, sizeof(value));
             RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
             return 0;
         }
@@ -1502,14 +1518,34 @@ uint64_t SyscallHandler::sys_ioctl(TrapFrame* tf) {
             RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
 
             int r = file->ioctl(req, &pgrp);
-            return r < 0 ? (uint64_t)-25 : 0;
+            return r < 0 ? (uint64_t)(int64_t)r : 0;
         }
 
-        case FIONREAD:
-            return (uint64_t)-25;
+        case TIOCSTI: {
+            if (!PCB::runningProcess()->checkOperation(argAddr, sizeof(char), SegmentDesc::SEG_R))
+                return (uint64_t)-14;
+
+            char c;
+            RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
+            c = *(char*)argAddr;
+            RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+
+            int r = file->ioctl(req, &c);
+            return r < 0 ? (uint64_t)(int64_t)r : 0;
+        }
+
+        case TCSBRK:
+        case TCXONC:
+        case TCFLSH:
+        case TIOCSCTTY:
+        case TIOCNOTTY: {
+            int value = (int)argAddr;
+            int r = file->ioctl(req, &value);
+            return r < 0 ? (uint64_t)(int64_t)r : 0;
+        }
 
         default:
-            return (uint64_t)-25;
+            return (uint64_t)-25; // ENOTTY
     }
 }
 

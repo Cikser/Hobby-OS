@@ -25,6 +25,7 @@ static constexpr int SIGSTOP = 19;
 static constexpr int SIGTSTP = 20;
 static constexpr int SIGTTIN = 21;
 static constexpr int SIGTTOU = 22;
+static constexpr int SIGWINCH = 28;
 static constexpr int NSIG = 32;
 
 static constexpr uint64_t SIG_DFL = 0;
@@ -88,6 +89,7 @@ inline SigDefaultAction sigDefaultAction(int signum) {
     case SIGTSTP: return SigDefaultAction::STOP;
     case SIGTTIN: return SigDefaultAction::STOP;
     case SIGTTOU: return SigDefaultAction::STOP;
+    case SIGWINCH: return SigDefaultAction::IGN;
     default: return SigDefaultAction::TERM;
     }
 }

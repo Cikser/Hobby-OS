@@ -1,10 +1,8 @@
 #include "console.h"
 #include "../../hw/riscv.h"
+#include "../terminal/tty_inode.h"
 
 Lock Console::m_lock = Lock();
-Semaphore* Console::m_sem = nullptr;
-uint32_t Console::m_head = 0;
-uint32_t Console::m_tail = 0;
 
 void Console::kputc(const char ch){
     while ((readReg(CONSOLE_STATUS) & CONSOLE_TX_STATUS_BIT) == 0){}
@@ -15,34 +13,9 @@ void Console::kputs(const char* s){
     while (*s) kputc(*s++);
 }
 
-char Console::kgetc(){
-    while (true) {
-        sem()->wait();
-        m_lock.acquire();
-        if (m_head == m_tail) {
-            m_lock.release();
-            continue;
-        }
-        char c = m_buffer[m_head];
-        m_head = (m_head + 1) % BUFFER_SIZE;
-        m_lock.release();
-        return c;
-    }
-}
-
 void Console::interruptHandler() {
     while ((readReg(CONSOLE_STATUS) & CONSOLE_RX_STATUS_BIT) != 0) {
-        char c = readReg(CONSOLE_RX_DATA);
-        
-        m_lock.acquire();
-        if ((m_tail + 1) % BUFFER_SIZE != m_head) {
-            m_buffer[m_tail] = c;
-            m_tail = (m_tail + 1) % BUFFER_SIZE;
-            m_lock.release();
-            sem()->signal();
-        } else {
-            m_lock.release();
-        }
+        TTYInode::instance()->receive(readReg(CONSOLE_RX_DATA));
     }
 }
 

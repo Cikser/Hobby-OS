@@ -49,7 +49,7 @@ public:
     virtual int truncate(uint64_t size) = 0;
     virtual void onOpen(uint32_t flags) {}
     virtual void onClose(uint32_t flags) {}
-    virtual int ioctl(uint64_t req, void* argp) { return -1; }
+    virtual int ioctl(uint64_t req, void* argp) { return -25; }
     virtual bool isSymlink() { return false; }
     virtual int readlink(char* buf, uint64_t bufsize) { return -1; }
     virtual VfsMount* mount() const { return nullptr; }

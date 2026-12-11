@@ -22,5 +22,8 @@ shell.elf: ../shell/shell
 tcc.elf: ../tcc/build/target/tcc
 	@cp ../tcc/build/target/tcc tcc.elf
 
+nano.elf: ../nano/build-nano/src/nano
+	@$(LIBC_DIR)/bin/riscv64-linux-musl-strip -o nano.elf ../nano/build-nano/src/nano
+
 clean:
 	rm -f *.o *.elf

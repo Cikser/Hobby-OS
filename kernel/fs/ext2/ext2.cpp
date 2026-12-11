@@ -8,6 +8,10 @@ KMemCache<Ext2Inode> *Ext2Inode::s_cache = nullptr;
 
 static constexpr uint32_t BLOCK_BUF_SIZE = 4096;
 
+static bool hasInlineData(const Ext2InodeDisk& raw) {
+    return (raw.i_mode & 0xF000) == EXT2_S_IFLNK && raw.i_blocks == 0;
+}
+
 struct BlockBuf {
 
     explicit BlockBuf(bool required = true) : buf((uint8_t*)Buddy::alloc(BLOCK_BUF_SIZE)) {
@@ -492,21 +496,23 @@ int Ext2Mount::unlink(VfsInode* parent, const char* path) {
             freeBlock(block);
         };
 
-        for (int i = 0; i < 12; i++) {
-            if (raw.i_block[i]) {
-                freeBlock(raw.i_block[i]);
-                raw.i_block[i] = 0;
+        if (!hasInlineData(raw)) {
+            for (int i = 0; i < 12; i++) {
+                if (raw.i_block[i]) {
+                    freeBlock(raw.i_block[i]);
+                    raw.i_block[i] = 0;
+                }
             }
+
+            freeSingleIndirect(raw.i_block[12]);
+            raw.i_block[12] = 0;
+
+            freeDoubleIndirect(raw.i_block[13]);
+            raw.i_block[13] = 0;
+
+            freeTripleIndirect(raw.i_block[14]);
+            raw.i_block[14] = 0;
         }
-
-        freeSingleIndirect(raw.i_block[12]);
-        raw.i_block[12] = 0;
-
-        freeDoubleIndirect(raw.i_block[13]);
-        raw.i_block[13] = 0;
-
-        freeTripleIndirect(raw.i_block[14]);
-        raw.i_block[14] = 0;
 
         freeInode(entry.inodeNum);
     }
@@ -710,7 +716,7 @@ int Ext2Inode::read(uint64_t offset, void* buf, uint64_t len) {
     if (!buf) return -1;
     if (len == 0) return 0;
     if (offset >= m_raw.i_size) return 0;
-    if (isDir()) return -1;
+    if (isDir() || hasInlineData(m_raw)) return -1;
     if (offset + len > m_raw.i_size)
         len = m_raw.i_size - offset;
 
@@ -786,7 +792,8 @@ int Ext2Inode::readdir(uint32_t index, DirEntry* dir) {
 }
 
 int Ext2Inode::write(uint64_t offset, const void* buf, uint64_t len) {
-    if (!buf || len == 0) return -1;
+    if (!buf || hasInlineData(m_raw)) return -1;
+    if (len == 0) return 0;
     m_mount->m_inodeMutex.wait();
 
     uint32_t blockSize = m_mount->blockSize();
@@ -831,7 +838,7 @@ int Ext2Inode::write(uint64_t offset, const void* buf, uint64_t len) {
 }
 
 int Ext2Inode::truncate(uint64_t size) {
-    if (size != 0) return -1;
+    if (size != 0 || hasInlineData(m_raw)) return -1;
 
     m_mount->m_inodeMutex.wait();
 

@@ -3592,9 +3592,12 @@ static void test_ioctl(void) {
     section("89. ioctl");
 
     struct winsize ws;
-    int r = ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws);
-    check(r == 0, "ioctl TIOCGWINSZ on stdout (tty) succeeds");
-    check(ws.ws_row > 0 && ws.ws_col > 0, "winsize has sane values");
+    int tty = open("/dev/tty", O_RDWR);
+    check(tty >= 0, "open /dev/tty");
+    int r = tty >= 0 ? ioctl(tty, TIOCGWINSZ, &ws) : -1;
+    check(r == 0, "ioctl TIOCGWINSZ on tty succeeds");
+    check(r == 0 && ws.ws_row > 0 && ws.ws_col > 0, "winsize has sane values");
+    if (tty >= 0) close(tty);
 
     int fd = open("/readme.txt", O_RDONLY);
     if (fd >= 0) {
@@ -3957,10 +3960,12 @@ static void test_devfs(void) {
         r = ioctl(fd, TIOCGWINSZ, &ws);
         check(r == 0 && ws.ws_col > 0, "ioctl TIOCGWINSZ through /dev/tty");
 
-        int pg_stdin = -1, pg_tty = -2;
-        ioctl(STDIN_FILENO, TIOCGPGRP, &pg_stdin);
-        ioctl(fd, TIOCGPGRP, &pg_tty);
-        check(pg_stdin == pg_tty, "/dev/tty and stdin share foreground pgid");
+        if (isatty(STDIN_FILENO)) {
+            int pg_stdin = -1, pg_tty = -2;
+            ioctl(STDIN_FILENO, TIOCGPGRP, &pg_stdin);
+            ioctl(fd, TIOCGPGRP, &pg_tty);
+            check(pg_stdin == pg_tty, "/dev/tty and stdin share foreground pgid");
+        }
         close(fd);
     }
 

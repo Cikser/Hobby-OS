@@ -18,6 +18,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -34,6 +35,7 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
@@ -5357,6 +5359,495 @@ static void test_wall_clock(void) {
     check(btime > 1700000000LL && abs64(btime - (rt.tv_sec - m2.tv_sec)) <= 2, "/proc/stat btime is the boot date");
 }
 
+/* ------------------------------------------------------------------ */
+/*  113. poll / ppoll                                                  */
+/* ------------------------------------------------------------------ */
+
+static void sleep_ms(long ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+static void kill_parent_after(long ms, int sig) {
+    pid_t child = fork();
+    if (child == 0) {
+        sleep_ms(ms);
+        kill(getppid(), sig);
+        _exit(0);
+    }
+}
+
+static void test_poll(void) {
+    section("113. poll / ppoll");
+
+    int p[2];
+    struct pollfd pf[2];
+    uint64_t t;
+    int r;
+
+    pipe(p);
+    pf[0] = (struct pollfd){ p[0], POLLIN, 0 };
+    pf[1] = (struct pollfd){ p[1], POLLOUT, 0 };
+    r = poll(pf, 2, 0);
+    check(r == 1, "empty pipe: only the write end is ready");
+    check(!(pf[0].revents & POLLIN) && (pf[1].revents & POLLOUT), "empty pipe: revents are POLLOUT on the write end only");
+
+    pf[0].revents = 0;
+    r = poll(pf, 1, 0);
+    check(r == 0 && pf[0].revents == 0, "zero timeout on an empty pipe returns 0");
+
+    t = mono_ms();
+    r = poll(pf, 1, 200);
+    t = mono_ms() - t;
+    check(r == 0, "timeout on an empty pipe returns 0");
+    check(t >= 190 && t < 600, "poll waits for the timeout");
+    printf("    200 ms timeout took %llu ms\n", (unsigned long long)t);
+
+    write(p[1], "x", 1);
+    t = mono_ms();
+    r = poll(pf, 1, 2000);
+    t = mono_ms() - t;
+    check(r == 1 && (pf[0].revents & POLLIN), "pipe with data reports POLLIN");
+    check(t < 100, "ready descriptor returns without waiting");
+
+    pf[0].events = POLLOUT;
+    pf[0].revents = 0;
+    check(poll(pf, 1, 0) == 0, "read end never reports POLLOUT");
+    pf[0].events = POLLIN;
+    pf[1].events = POLLIN;
+    pf[1].revents = 0;
+    check(poll(pf + 1, 1, 0) == 0, "write end never reports POLLIN");
+
+    pf[0].events = 0;
+    pf[0].revents = 0;
+    check(poll(pf, 1, 0) == 0 && pf[0].revents == 0, "empty event mask reports nothing");
+    close(p[0]);
+    close(p[1]);
+
+    pipe(p);
+    close(p[1]);
+    pf[0] = (struct pollfd){ p[0], POLLIN, 0 };
+    r = poll(pf, 1, 0);
+    check(r == 1 && (pf[0].revents & POLLIN), "EOF on a pipe reports POLLIN");
+    close(p[0]);
+
+    pipe2(p, O_NONBLOCK);
+    int filled = 0;
+    while (write(p[1], "f", 1) == 1) filled++;
+    pf[1] = (struct pollfd){ p[1], POLLOUT, 0 };
+    check(errno == EAGAIN && filled > 0, "fill the pipe until EAGAIN");
+    check(poll(pf + 1, 1, 0) == 0, "full pipe is not writable");
+    char drain[64];
+    read(p[0], drain, 1);
+    check(poll(pf + 1, 1, 0) == 1 && (pf[1].revents & POLLOUT), "draining makes the pipe writable");
+    close(p[0]);
+    close(p[1]);
+
+    struct pollfd bad[3] = { { -1, POLLIN, 7 }, { 999, POLLIN, 0 }, { 0, 0, 0 } };
+    r = poll(bad, 2, 0);
+    check(r == 1, "invalid descriptor counts as one ready entry");
+    check(bad[0].revents == 0, "negative fd is ignored and revents is cleared");
+    check(bad[1].revents == POLLNVAL, "closed fd reports POLLNVAL");
+
+    int fd = open("/poll_reg", O_CREAT | O_RDWR, 0644);
+    struct pollfd rf = { fd, POLLIN | POLLOUT, 0 };
+    r = poll(&rf, 1, 0);
+    check(r == 1 && rf.revents == (POLLIN | POLLOUT), "regular file is always ready");
+    close(fd);
+    unlink("/poll_reg");
+
+    t = mono_ms();
+    r = poll(NULL, 0, 100);
+    t = mono_ms() - t;
+    check(r == 0 && t >= 90 && t < 500, "poll with no descriptors sleeps for the timeout");
+
+    pipe(p);
+    pf[0] = (struct pollfd){ p[0], POLLIN, 0 };
+    pid_t child = fork();
+    if (child == 0) {
+        sleep_ms(150);
+        write(p[1], "w", 1);
+        _exit(0);
+    }
+    t = mono_ms();
+    r = poll(pf, 1, -1);
+    t = mono_ms() - t;
+    check(r == 1 && (pf[0].revents & POLLIN), "blocked poll wakes when another process writes");
+    check(t >= 100 && t < 1000, "blocked poll waited for the writer");
+    waitpid(child, NULL, 0);
+
+    read(p[0], drain, 1);
+    pf[0].revents = 0;
+    child = fork();
+    if (child == 0) {
+        sleep_ms(150);
+        close(p[1]);
+        _exit(0);
+    }
+    close(p[1]);
+    r = poll(pf, 1, 3000);
+    check(r == 1 && (pf[0].revents & POLLIN), "blocked poll wakes when the last writer closes");
+    waitpid(child, NULL, 0);
+    close(p[0]);
+
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler_tty_sig;
+    sigaction(SIGUSR1, &sa, &old);
+
+    pipe(p);
+    pf[0] = (struct pollfd){ p[0], POLLIN, 0 };
+    g_tty_sig = 0;
+    kill_parent_after(150, SIGUSR1);
+    errno = 0;
+    r = poll(pf, 1, -1);
+    check(r == -1 && errno == EINTR && g_tty_sig == SIGUSR1, "a signal interrupts a blocked poll with EINTR");
+    wait(NULL);
+
+    g_tty_sig = 0;
+    kill_parent_after(100, SIGUSR1);
+    errno = 0;
+    r = poll(NULL, 0, 3000);
+    check(r == -1 && errno == EINTR, "a signal interrupts a poll with no descriptors");
+    wait(NULL);
+
+    sigset_t block, none, cur;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigemptyset(&none);
+    g_tty_sig = 0;
+    kill_parent_after(100, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &block, NULL);
+    sigset_t mask = block;
+    t = mono_ms();
+    r = ppoll(pf, 1, &(struct timespec){ 0, 400 * 1000000L }, &none);
+    t = mono_ms() - t;
+    check(r == -1 && errno == EINTR && g_tty_sig == SIGUSR1, "ppoll mask unblocks a signal while waiting");
+    wait(NULL);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+
+    g_tty_sig = 0;
+    kill_parent_after(100, SIGUSR1);
+    t = mono_ms();
+    r = ppoll(pf, 1, &(struct timespec){ 0, 400 * 1000000L }, &mask);
+    t = mono_ms() - t;
+    check(r == 0 && t >= 380, "ppoll mask keeps a blocked signal from interrupting the wait");
+    sigprocmask(SIG_SETMASK, &none, &cur);
+    check(sigismember(&cur, SIGUSR1) == 0, "ppoll restores the caller's signal mask");
+    wait(NULL);
+    sigaction(SIGUSR1, &old, NULL);
+
+    t = mono_ms();
+    r = ppoll(pf, 1, &(struct timespec){ 0, 150 * 1000000L }, NULL);
+    t = mono_ms() - t;
+    check(r == 0 && t >= 140 && t < 600, "ppoll honours a timespec timeout");
+
+    errno = 0;
+    r = ppoll(pf, 1, &(struct timespec){ 0, 1000000000L }, NULL);
+    check(r == -1 && errno == EINVAL, "ppoll rejects tv_nsec >= 1e9");
+    errno = 0;
+    r = ppoll(pf, 1, &(struct timespec){ -1, 0 }, NULL);
+    check(r == -1 && errno == EINVAL, "ppoll rejects a negative tv_sec");
+    errno = 0;
+    r = (int)syscall(SYS_ppoll, pf, 1, NULL, &none, 4);
+    check(r == -1 && errno == EINVAL, "ppoll rejects a wrong sigsetsize");
+    errno = 0;
+    r = (int)syscall(SYS_ppoll, (void*)1, 1, NULL, NULL, 8);
+    check(r == -1 && errno == EFAULT, "ppoll with a bad fds pointer fails with EFAULT");
+    errno = 0;
+    r = (int)syscall(SYS_ppoll, pf, 1, (void*)1, NULL, 8);
+    check(r == -1 && errno == EFAULT, "ppoll with a bad timeout pointer fails with EFAULT");
+    errno = 0;
+    r = (int)syscall(SYS_ppoll, pf, 1, NULL, (void*)1, 8);
+    check(r == -1 && errno == EFAULT, "ppoll with a bad sigmask pointer fails with EFAULT");
+    errno = 0;
+    r = poll(pf, 100000, 0);
+    check(r == -1 && errno == EINVAL, "poll with an enormous nfds fails with EINVAL");
+    close(p[0]);
+    close(p[1]);
+
+    struct termios saved;
+    char c;
+    fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    struct pollfd tf = { fd, POLLIN, 0 };
+    tty_raw(fd, &saved, 1, 0);
+    check(poll(&tf, 1, 0) == 0, "raw tty without input is not readable");
+    tty_inject(fd, "a");
+    tf.revents = 0;
+    check(poll(&tf, 1, 0) == 1 && (tf.revents & POLLIN), "raw tty with input is readable");
+    check(read(fd, &c, 1) == 1 && c == 'a', "poll does not consume tty input");
+    check(poll(&tf, 1, 0) == 0, "tty is not readable once drained");
+
+    child = fork();
+    if (child == 0) {
+        sleep_ms(150);
+        ioctl(fd, TIOCSTI, "z");
+        _exit(0);
+    }
+    t = mono_ms();
+    tf.revents = 0;
+    r = poll(&tf, 1, 3000);
+    t = mono_ms() - t;
+    check(r == 1 && (tf.revents & POLLIN) && t >= 100 && t < 2000, "blocked poll wakes on tty input");
+    waitpid(child, NULL, 0);
+    read(fd, &c, 1);
+
+    tf.events = POLLOUT;
+    tf.revents = 0;
+    check(poll(&tf, 1, 0) == 1 && (tf.revents & POLLOUT), "tty is writable");
+    tf.events = POLLIN;
+
+    struct termios t2 = saved;
+    t2.c_lflag &= ~ECHO;
+    t2.c_lflag |= ICANON;
+    tcsetattr(fd, TCSAFLUSH, &t2);
+    tty_inject(fd, "abc");
+    check(poll(&tf, 1, 0) == 0, "canonical tty is not readable before a newline");
+    tty_inject(fd, "\n");
+    tf.revents = 0;
+    check(poll(&tf, 1, 0) == 1 && (tf.revents & POLLIN), "canonical tty is readable after a newline");
+
+    tcflush(fd, TCIFLUSH);
+    tty_close(fd, &saved);
+}
+
+/* ------------------------------------------------------------------ */
+/*  114. select / pselect6                                             */
+/* ------------------------------------------------------------------ */
+
+static void test_select(void) {
+    section("114. select / pselect6");
+
+    int p[2];
+    fd_set rs, ws, es;
+    struct timeval tv;
+    uint64_t t;
+    int r;
+    char drain[8];
+
+    pipe(p);
+
+    FD_ZERO(&rs);
+    FD_ZERO(&ws);
+    FD_SET(p[0], &rs);
+    FD_SET(p[1], &ws);
+    tv = (struct timeval){ 0, 0 };
+    r = select(p[1] + 1, &rs, &ws, NULL, &tv);
+    check(r == 1, "empty pipe: select reports only the write end");
+    check(!FD_ISSET(p[0], &rs) && FD_ISSET(p[1], &ws), "empty pipe: read set cleared, write set kept");
+
+    FD_ZERO(&rs);
+    FD_SET(p[0], &rs);
+    tv = (struct timeval){ 0, 150000 };
+    t = mono_ms();
+    r = select(p[0] + 1, &rs, NULL, NULL, &tv);
+    t = mono_ms() - t;
+    check(r == 0 && !FD_ISSET(p[0], &rs), "select timeout returns 0 and clears the set");
+    check(t >= 140 && t < 600, "select waits for the timeout");
+
+    write(p[1], "x", 1);
+    FD_ZERO(&rs);
+    FD_ZERO(&ws);
+    FD_SET(p[0], &rs);
+    FD_SET(p[1], &ws);
+    r = select(p[1] + 1, &rs, &ws, NULL, NULL);
+    check(r == 2 && FD_ISSET(p[0], &rs) && FD_ISSET(p[1], &ws), "select counts ready descriptors in both sets");
+
+    FD_ZERO(&rs);
+    FD_ZERO(&es);
+    FD_SET(p[0], &rs);
+    FD_SET(p[0], &es);
+    tv = (struct timeval){ 0, 0 };
+    r = select(p[0] + 1, &rs, NULL, &es, &tv);
+    check(r == 1 && FD_ISSET(p[0], &rs) && !FD_ISSET(p[0], &es), "except set never reports anything");
+
+    r = select(p[0] + 1, NULL, NULL, NULL, &(struct timeval){ 0, 0 });
+    check(r == 0, "select without sets and a zero timeout returns 0");
+
+    read(p[0], drain, 1);
+    int high = dup2(p[0], 63);
+    check(high == 63, "dup2 to the highest descriptor");
+    if (high == 63) {
+        write(p[1], "h", 1);
+        FD_ZERO(&rs);
+        FD_SET(63, &rs);
+        tv = (struct timeval){ 0, 0 };
+        r = select(64, &rs, NULL, NULL, &tv);
+        check(r == 1 && FD_ISSET(63, &rs), "select handles the last bit of the first word");
+        read(p[0], drain, 1);
+        close(63);
+    }
+
+    FD_ZERO(&rs);
+    FD_SET(p[0], &rs);
+    FD_SET(50, &rs);
+    errno = 0;
+    r = select(51, &rs, NULL, NULL, &(struct timeval){ 0, 0 });
+    check(r == -1 && errno == EBADF, "select with a closed descriptor fails with EBADF");
+
+    errno = 0;
+    r = (int)syscall(SYS_pselect6, -1, NULL, NULL, NULL, NULL, NULL);
+    check(r == -1 && errno == EINVAL, "pselect6 rejects a negative nfds");
+    errno = 0;
+    r = (int)syscall(SYS_pselect6, 2000, NULL, NULL, NULL, NULL, NULL);
+    check(r == -1 && errno == EINVAL, "pselect6 rejects nfds above 1024");
+    errno = 0;
+    r = (int)syscall(SYS_pselect6, 4, (void*)1, NULL, NULL, NULL, NULL);
+    check(r == -1 && errno == EFAULT, "pselect6 with a bad fd_set pointer fails with EFAULT");
+    errno = 0;
+    r = (int)syscall(SYS_pselect6, 4, NULL, NULL, NULL, (void*)1, NULL);
+    check(r == -1 && errno == EFAULT, "pselect6 with a bad timeout pointer fails with EFAULT");
+    errno = 0;
+    r = select(0, NULL, NULL, NULL, &(struct timeval){ 0, -1 });
+    check(r == -1 && errno == EINVAL, "select rejects a negative tv_usec");
+
+    t = mono_ms();
+    r = select(0, NULL, NULL, NULL, &(struct timeval){ 0, 100000 });
+    t = mono_ms() - t;
+    check(r == 0 && t >= 90 && t < 500, "select with nfds 0 sleeps for the timeout");
+
+    pid_t child = fork();
+    if (child == 0) {
+        sleep_ms(150);
+        write(p[1], "w", 1);
+        _exit(0);
+    }
+    FD_ZERO(&rs);
+    FD_SET(p[0], &rs);
+    t = mono_ms();
+    r = select(p[0] + 1, &rs, NULL, NULL, NULL);
+    t = mono_ms() - t;
+    check(r == 1 && FD_ISSET(p[0], &rs) && t >= 100 && t < 1000, "blocked select wakes when another process writes");
+    waitpid(child, NULL, 0);
+    read(p[0], drain, 1);
+
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler_tty_sig;
+    sigaction(SIGUSR1, &sa, &old);
+
+    g_tty_sig = 0;
+    kill_parent_after(150, SIGUSR1);
+    FD_ZERO(&rs);
+    FD_SET(p[0], &rs);
+    errno = 0;
+    r = select(p[0] + 1, &rs, NULL, NULL, NULL);
+    check(r == -1 && errno == EINTR && g_tty_sig == SIGUSR1, "a signal interrupts a blocked select with EINTR");
+    wait(NULL);
+
+    sigset_t block, none, cur;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigemptyset(&none);
+
+    g_tty_sig = 0;
+    kill_parent_after(100, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &block, NULL);
+    FD_ZERO(&rs);
+    FD_SET(p[0], &rs);
+    errno = 0;
+    r = pselect(p[0] + 1, &rs, NULL, NULL, &(struct timespec){ 0, 400 * 1000000L }, &none);
+    check(r == -1 && errno == EINTR && g_tty_sig == SIGUSR1, "pselect mask unblocks a signal while waiting");
+    wait(NULL);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+
+    g_tty_sig = 0;
+    kill_parent_after(100, SIGUSR1);
+    FD_ZERO(&rs);
+    FD_SET(p[0], &rs);
+    t = mono_ms();
+    r = pselect(p[0] + 1, &rs, NULL, NULL, &(struct timespec){ 0, 400 * 1000000L }, &block);
+    t = mono_ms() - t;
+    check(r == 0 && t >= 380, "pselect mask keeps a blocked signal from interrupting the wait");
+    sigprocmask(SIG_SETMASK, &none, &cur);
+    check(sigismember(&cur, SIGUSR1) == 0, "pselect restores the caller's signal mask");
+    wait(NULL);
+    sigaction(SIGUSR1, &old, NULL);
+
+    close(p[0]);
+    close(p[1]);
+
+    struct termios saved;
+    char c;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    tty_raw(fd, &saved, 1, 0);
+    FD_ZERO(&rs);
+    FD_SET(fd, &rs);
+    tv = (struct timeval){ 0, 0 };
+    check(select(fd + 1, &rs, NULL, NULL, &tv) == 0, "raw tty without input is not selectable");
+    tty_inject(fd, "q");
+    FD_ZERO(&rs);
+    FD_SET(fd, &rs);
+    tv = (struct timeval){ 0, 0 };
+    check(select(fd + 1, &rs, NULL, NULL, &tv) == 1 && FD_ISSET(fd, &rs), "raw tty with input is selectable");
+    check(read(fd, &c, 1) == 1 && c == 'q', "select does not consume tty input");
+
+    FD_ZERO(&ws);
+    FD_SET(fd, &ws);
+    tv = (struct timeval){ 0, 0 };
+    check(select(fd + 1, NULL, &ws, NULL, &tv) == 1 && FD_ISSET(fd, &ws), "tty is writable");
+
+    tty_close(fd, &saved);
+}
+
+/* ------------------------------------------------------------------ */
+/*  115. fsync / fdatasync / fchown / fchownat / getgroups             */
+/* ------------------------------------------------------------------ */
+
+static void test_fsync_chown(void) {
+    section("115. fsync, fdatasync, fchown, fchownat, getgroups");
+
+    int fd = open("/sync_file", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    check(fd >= 0, "create a file");
+    if (fd < 0) return;
+
+    check(write(fd, "durable", 7) == 7, "write to the file");
+    check(fsync(fd) == 0, "fsync on a regular file succeeds");
+    check(fdatasync(fd) == 0, "fdatasync on a regular file succeeds");
+
+    char buf[16];
+    check(pread(fd, buf, 7, 0) == 7 && memcmp(buf, "durable", 7) == 0, "data is intact after fsync");
+
+    errno = 0;
+    check(fsync(999) == -1 && errno == EBADF, "fsync on a bad fd fails with EBADF");
+    errno = 0;
+    check(fdatasync(999) == -1 && errno == EBADF, "fdatasync on a bad fd fails with EBADF");
+    errno = 0;
+    check(fsync(-1) == -1 && errno == EBADF, "fsync on fd -1 fails with EBADF");
+
+    check(fchown(fd, 0, 0) == 0, "fchown succeeds");
+    check(fchown(fd, (uid_t)-1, (gid_t)-1) == 0, "fchown with -1 leaves ownership alone");
+    errno = 0;
+    check(fchown(999, 0, 0) == -1 && errno == EBADF, "fchown on a bad fd fails with EBADF");
+
+    struct stat st;
+    check(fstat(fd, &st) == 0 && st.st_uid == 0 && st.st_gid == 0 && st.st_size == 7, "file is still owned by root and intact");
+    close(fd);
+
+    check(chown("/sync_file", 0, 0) == 0, "chown on an existing path succeeds");
+    check(lchown("/sync_file", 0, 0) == 0, "lchown on an existing path succeeds");
+    check(fchownat(AT_FDCWD, "/sync_file", 0, 0, 0) == 0, "fchownat with AT_FDCWD succeeds");
+    errno = 0;
+    check(chown("/no_such_file", 0, 0) == -1 && errno == ENOENT, "chown on a missing path fails with ENOENT");
+    errno = 0;
+    check(chown("", 0, 0) == -1 && errno == ENOENT, "chown on an empty path fails with ENOENT");
+    errno = 0;
+    check(syscall(SYS_fchownat, AT_FDCWD, (void*)1, 0, 0, 0) == -1 && errno == EFAULT, "fchownat with a bad path pointer fails with EFAULT");
+    errno = 0;
+    check(syscall(SYS_fchownat, AT_FDCWD, NULL, 0, 0, 0) == -1 && errno == EFAULT, "fchownat with a NULL path fails with EFAULT");
+    unlink("/sync_file");
+
+    gid_t groups[8];
+    check(getgroups(0, NULL) == 0, "getgroups(0) reports no supplementary groups");
+    check(getgroups(8, groups) == 0, "getgroups with a buffer reports no supplementary groups");
+}
+
 int main(int argc, char** argv) {
     /* unbuffered stdout: output order matches the old raw-write printf,
        and nothing buffered gets duplicated across fork() */
@@ -5483,6 +5974,9 @@ int main(int argc, char** argv) {
     test_chmod();
     test_flush_icache();
     test_wall_clock();
+    test_poll();
+    test_select();
+    test_fsync_chown();
 
     print_summary();
     return 0;

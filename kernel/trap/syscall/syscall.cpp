@@ -19,6 +19,8 @@ static constexpr int LINUX_ENOENT = 2;
 static constexpr int LINUX_EBADF = 9;
 static constexpr int LINUX_EBUSY = 16;
 static constexpr int LINUX_EINVAL = 22;
+static constexpr int LINUX_EINTR = 4;
+static constexpr int LINUX_ENOMEM = 12;
 
 void SyscallHandler::handle(TrapFrame* tf) {
     switch (tf->a7) {
@@ -97,6 +99,13 @@ void SyscallHandler::handle(TrapFrame* tf) {
     case SYS_UTIMENSAT: tf->a0 = sys_utimensat(tf); break;
     case SYS_RENAMEAT2: tf->a0 = sys_renameat2(tf); break;
     case SYS_SYSINFO: tf->a0 = sys_sysinfo(tf); break;
+    case SYS_PPOLL: tf->a0 = sys_ppoll(tf); break;
+    case SYS_PSELECT6: tf->a0 = sys_pselect6(tf); break;
+    case SYS_FSYNC: tf->a0 = sys_fsync(tf); break;
+    case SYS_FDATASYNC: tf->a0 = sys_fsync(tf); break;
+    case SYS_FCHOWN: tf->a0 = sys_fchown(tf); break;
+    case SYS_FCHOWNAT: tf->a0 = sys_fchownat(tf); break;
+    case SYS_GETGROUPS: tf->a0 = sys_getgroups(tf); break;
     default:
         Console::kprintf("unknown syscall: %d\n", tf->a7);
         tf->a0 = -38;
@@ -1894,4 +1903,304 @@ uint64_t SyscallHandler::sys_renameat2(TrapFrame* tf) {
 
     int ret = VFS::rename(oldAbsPath, newAbsPath);
     return (ret == 0) ? 0 : (uint64_t)-LINUX_ENOENT;
+}
+
+struct pollfd_t {
+    int32_t fd;
+    int16_t events;
+    int16_t revents;
+};
+
+static constexpr int16_t LINUX_POLLIN = 0x1;
+static constexpr int16_t LINUX_POLLOUT = 0x4;
+static constexpr int16_t LINUX_POLLNVAL = 0x20;
+static constexpr uint64_t POLL_MAX_FDS = 1024;
+static constexpr time_t POLL_SLICE_TICKS = 2;
+
+struct PollMaskScope {
+    uint64_t saved;
+    bool active;
+
+    PollMaskScope(uint64_t sigmaskAddr) : saved(0), active(false) {
+        if (!sigmaskAddr) return;
+        RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
+        uint64_t mask = *(uint64_t*)sigmaskAddr;
+        RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+        constexpr int SIG_SETMASK = 2;
+        PCB::runningProcess()->sigprocmask(SIG_SETMASK, &mask, &saved);
+        active = true;
+    }
+
+    void keepUntilSignal() {
+        if (!active) return;
+        PCB::running()->deferSigMaskRestore(saved);
+        active = false;
+    }
+
+    ~PollMaskScope() {
+        constexpr int SIG_SETMASK = 2;
+        if (active) PCB::runningProcess()->sigprocmask(SIG_SETMASK, &saved, nullptr);
+    }
+};
+
+static int readPollTimeout(uint64_t addr, bool* infinite, time_t* deadline) {
+    *infinite = addr == 0;
+    *deadline = 0;
+    if (*infinite) return 0;
+
+    if (!PCB::runningProcess()->checkOperation(addr, sizeof(timespec), SegmentDesc::SEG_R))
+        return -LINUX_EFAULT;
+
+    RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
+    int64_t sec = (int64_t)((timespec*)addr)->tv_sec;
+    int64_t nsec = (int64_t)((timespec*)addr)->tv_nsec;
+    RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+
+    if (sec < 0 || nsec < 0 || nsec >= 1000000000LL) return -LINUX_EINVAL;
+    if (sec > (1LL << 40)) {
+        *infinite = true;
+        return 0;
+    }
+
+    *deadline = TrapHandler::getTicks() + sec * 1000 + (nsec + 999999) / 1000000;
+    return 0;
+}
+
+static int pollWait(bool infinite, time_t deadline) {
+    time_t slice = POLL_SLICE_TICKS;
+    if (!infinite) {
+        time_t now = TrapHandler::getTicks();
+        if (now >= deadline) return 0;
+        if (deadline - now < slice) slice = deadline - now;
+    }
+
+    if (PCB::runningProcess()->hasPendingSignal()) return -LINUX_EINTR;
+
+    PCB::sleep(slice);
+    return 1;
+}
+
+uint64_t SyscallHandler::sys_ppoll(TrapFrame* tf) {
+    auto* ufds = (pollfd_t*)tf->a0;
+    uint64_t nfds = tf->a1;
+    uint64_t timeoutAddr = tf->a2;
+    uint64_t sigmaskAddr = tf->a3;
+    uint64_t sigsetsize = tf->a4;
+
+    Process* proc = PCB::runningProcess();
+
+    if (nfds > POLL_MAX_FDS) return (uint64_t)-LINUX_EINVAL;
+    if (sigmaskAddr) {
+        if (sigsetsize != sizeof(uint64_t)) return (uint64_t)-LINUX_EINVAL;
+        if (!proc->checkOperation(sigmaskAddr, sizeof(uint64_t), SegmentDesc::SEG_R))
+            return (uint64_t)-LINUX_EFAULT;
+    }
+
+    bool infinite;
+    time_t deadline;
+    int err = readPollTimeout(timeoutAddr, &infinite, &deadline);
+    if (err) return (uint64_t)(int64_t)err;
+
+    if (nfds == 0) {
+        PollMaskScope scope(sigmaskAddr);
+        while (true) {
+            int w = pollWait(infinite, deadline);
+            if (w == -LINUX_EINTR) scope.keepUntilSignal();
+            if (w <= 0) return (uint64_t)(int64_t)w;
+        }
+    }
+
+    uint64_t bytes = nfds * sizeof(pollfd_t);
+    if (!proc->checkOperation((uint64_t)ufds, bytes, SegmentDesc::SEG_R) ||
+        !proc->checkOperation((uint64_t)ufds, bytes, SegmentDesc::SEG_W))
+        return (uint64_t)-LINUX_EFAULT;
+
+    auto* fds = (pollfd_t*)MemoryAllocator::kmalloc(bytes);
+    if (!fds) return (uint64_t)-LINUX_ENOMEM;
+
+    RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
+    memcpy(fds, ufds, bytes);
+    RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+
+    int64_t ret;
+    {
+        PollMaskScope scope(sigmaskAddr);
+        while (true) {
+            int ready = 0;
+            for (uint64_t i = 0; i < nfds; i++) {
+                fds[i].revents = 0;
+                if (fds[i].fd < 0) continue;
+
+                File* file = proc->getFile(fds[i].fd);
+                if (!file) {
+                    fds[i].revents = LINUX_POLLNVAL;
+                    ready++;
+                    continue;
+                }
+
+                if ((fds[i].events & LINUX_POLLIN) && file->pollRead())
+                    fds[i].revents |= LINUX_POLLIN;
+                if ((fds[i].events & LINUX_POLLOUT) && file->pollWrite())
+                    fds[i].revents |= LINUX_POLLOUT;
+                if (fds[i].revents) ready++;
+            }
+
+            if (ready > 0) {
+                ret = ready;
+                break;
+            }
+
+            int w = pollWait(infinite, deadline);
+            if (w <= 0) {
+                if (w == -LINUX_EINTR) scope.keepUntilSignal();
+                ret = w;
+                break;
+            }
+        }
+    }
+
+    if (ret >= 0) {
+        RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
+        memcpy(ufds, fds, bytes);
+        RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+    }
+
+    MemoryAllocator::kfree(fds);
+    return (uint64_t)ret;
+}
+
+uint64_t SyscallHandler::sys_pselect6(TrapFrame* tf) {
+    auto nfds = (int64_t)tf->a0;
+    uint64_t setAddr[3] = {tf->a1, tf->a2, tf->a3};
+    uint64_t timeoutAddr = tf->a4;
+    uint64_t sigArgAddr = tf->a5;
+
+    Process* proc = PCB::runningProcess();
+
+    if (nfds < 0 || nfds > (int64_t)POLL_MAX_FDS) return (uint64_t)-LINUX_EINVAL;
+
+    uint64_t bytes = (uint64_t)((nfds + 63) / 64) * sizeof(uint64_t);
+
+    uint64_t sigmaskAddr = 0;
+    if (sigArgAddr) {
+        if (!proc->checkOperation(sigArgAddr, 2 * sizeof(uint64_t), SegmentDesc::SEG_R))
+            return (uint64_t)-LINUX_EFAULT;
+        RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
+        sigmaskAddr = ((uint64_t*)sigArgAddr)[0];
+        uint64_t sigsetsize = ((uint64_t*)sigArgAddr)[1];
+        RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+        if (sigmaskAddr) {
+            if (sigsetsize != sizeof(uint64_t)) return (uint64_t)-LINUX_EINVAL;
+            if (!proc->checkOperation(sigmaskAddr, sizeof(uint64_t), SegmentDesc::SEG_R))
+                return (uint64_t)-LINUX_EFAULT;
+        }
+    }
+
+    bool infinite;
+    time_t deadline;
+    int err = readPollTimeout(timeoutAddr, &infinite, &deadline);
+    if (err) return (uint64_t)(int64_t)err;
+
+    uint64_t in[3][POLL_MAX_FDS / 64] = {};
+    uint64_t out[3][POLL_MAX_FDS / 64] = {};
+
+    for (int k = 0; k < 3; k++) {
+        if (!setAddr[k] || bytes == 0) continue;
+        if (!proc->checkOperation(setAddr[k], bytes, SegmentDesc::SEG_R) ||
+            !proc->checkOperation(setAddr[k], bytes, SegmentDesc::SEG_W))
+            return (uint64_t)-LINUX_EFAULT;
+        RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
+        memcpy(in[k], (void*)setAddr[k], bytes);
+        RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+    }
+
+    int64_t ret;
+    {
+        PollMaskScope scope(sigmaskAddr);
+        while (true) {
+            int ready = 0;
+            memset(out, 0, sizeof(out));
+
+            for (int64_t fd = 0; fd < nfds; fd++) {
+                uint64_t bit = 1ULL << (fd & 63);
+                uint64_t word = (uint64_t)fd >> 6;
+                bool wantRead = in[0][word] & bit;
+                bool wantWrite = in[1][word] & bit;
+                bool wantExcept = in[2][word] & bit;
+                if (!wantRead && !wantWrite && !wantExcept) continue;
+
+                File* file = proc->getFile((int)fd);
+                if (!file) return (uint64_t)-LINUX_EBADF;
+
+                if (wantRead && file->pollRead()) {
+                    out[0][word] |= bit;
+                    ready++;
+                }
+                if (wantWrite && file->pollWrite()) {
+                    out[1][word] |= bit;
+                    ready++;
+                }
+            }
+
+            if (ready > 0) {
+                ret = ready;
+                break;
+            }
+
+            int w = pollWait(infinite, deadline);
+            if (w <= 0) {
+                if (w == -LINUX_EINTR) scope.keepUntilSignal();
+                ret = w;
+                break;
+            }
+        }
+    }
+
+    if (ret >= 0) {
+        for (int k = 0; k < 3; k++) {
+            if (!setAddr[k] || bytes == 0) continue;
+            RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
+            memcpy((void*)setAddr[k], out[k], bytes);
+            RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
+        }
+    }
+
+    return (uint64_t)ret;
+}
+
+uint64_t SyscallHandler::sys_fsync(TrapFrame* tf) {
+    int fd = (int)(int64_t)tf->a0;
+
+    File* file = PCB::runningProcess()->getFile(fd);
+    if (!file) return (uint64_t)-LINUX_EBADF;
+
+    return 0;
+}
+
+uint64_t SyscallHandler::sys_fchown(TrapFrame* tf) {
+    int fd = (int)(int64_t)tf->a0;
+
+    File* file = PCB::runningProcess()->getFile(fd);
+    if (!file) return (uint64_t)-LINUX_EBADF;
+
+    return 0;
+}
+
+uint64_t SyscallHandler::sys_fchownat(TrapFrame* tf) {
+    int dirfd = (int)(int64_t)tf->a0;
+
+    AutoPath path(copyPathFromUser(tf->a1));
+    if (!path.valid()) return (uint64_t)-LINUX_EFAULT;
+    if (path.path[0] == '\0') return (uint64_t)-LINUX_ENOENT;
+    if (path.path[0] != '/' && dirfd != -100) return (uint64_t)-LINUX_ENOENT;
+
+    VfsInode* inode = VFS::resolvePath(path);
+    if (!inode) return (uint64_t)-LINUX_ENOENT;
+
+    VFS::putInode(inode, inode->inodeNum());
+    return 0;
+}
+
+uint64_t SyscallHandler::sys_getgroups(TrapFrame* tf) {
+    return 0;
 }

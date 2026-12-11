@@ -136,9 +136,17 @@ void SignalHandler::signalDispatch(TrapFrame* tf) {
     SignalHandler* sh = proc->m_signalHandler;
     if (!sh) return;
 
-    uint64_t threadMask = PCB::running()->m_sigMask;
+    PCB* self = PCB::running();
+    uint64_t threadMask = self->m_sigMask;
+    bool restore = self->m_hasRestoreSigMask;
+    uint64_t restoreMask = self->m_restoreSigMask;
+    self->m_hasRestoreSigMask = false;
 
     int signum = sh->dequeue(threadMask);
+    if (restore) {
+        self->m_sigMask = restoreMask;
+        threadMask = restoreMask;
+    }
     if (!signum) return;
 
     SignalAction action;

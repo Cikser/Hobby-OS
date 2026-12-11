@@ -14,6 +14,13 @@ enum Syscall {
     SYS_UNLINKAT = 35,
     SYS_SYMLINKAT = 36,
     SYS_FTRUNCATE = 46,
+    SYS_FCHOWN = 55,
+    SYS_FCHOWNAT = 54,
+    SYS_PSELECT6 = 72,
+    SYS_PPOLL = 73,
+    SYS_FSYNC = 82,
+    SYS_FDATASYNC = 83,
+    SYS_GETGROUPS = 158,
     SYS_FACCESSAT = 48,
     SYS_CHDIR = 49,
     SYS_FCHMOD = 52,
@@ -162,6 +169,12 @@ private:
     static uint64_t sys_utimensat(TrapFrame* tf);
     static uint64_t sys_renameat2(TrapFrame* tf);
     static uint64_t sys_sysinfo(TrapFrame* tf);
+    static uint64_t sys_ppoll(TrapFrame* tf);
+    static uint64_t sys_pselect6(TrapFrame* tf);
+    static uint64_t sys_fsync(TrapFrame* tf);
+    static uint64_t sys_fchown(TrapFrame* tf);
+    static uint64_t sys_fchownat(TrapFrame* tf);
+    static uint64_t sys_getgroups(TrapFrame* tf);
 };
 
 #endif

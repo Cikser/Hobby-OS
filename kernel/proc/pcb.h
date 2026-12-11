@@ -57,6 +57,7 @@ public:
     static PCB* running() { return s_running; }
     static Process* runningProcess() { return s_running->owner();}
     void setTidAddress(uint64_t addr) { m_tidAddress = addr; }
+    void deferSigMaskRestore(uint64_t mask) { m_restoreSigMask = mask; m_hasRestoreSigMask = true; }
     uint64_t tidAddress() const { return m_tidAddress; }
     pid_t tgid() const { return m_tgid; }
 
@@ -115,6 +116,8 @@ protected:
     uint64_t m_tidAddress;
     pid_t m_tgid;
     uint64_t m_sigMask;
+    uint64_t m_restoreSigMask;
+    bool m_hasRestoreSigMask;
     SignalHandler* m_signalHandler;
     mutable Lock m_lock;
 

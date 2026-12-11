@@ -100,6 +100,18 @@ int File::chmod(uint32_t mode) {
     return m_inode->chmod(mode);
 }
 
+bool File::pollRead() {
+    uint32_t mode = m_flags & 0x3;
+    if (!m_inode || (mode != O_RDONLY && mode != O_RDWR)) return false;
+    return m_inode->canRead();
+}
+
+bool File::pollWrite() {
+    uint32_t mode = m_flags & 0x3;
+    if (!m_inode || (mode != O_WRONLY && mode != O_RDWR)) return false;
+    return m_inode->canWrite();
+}
+
 int File::fstat(InodeStat* st) const {
     if (!m_inode) return -1;
     return m_inode->stat(st);

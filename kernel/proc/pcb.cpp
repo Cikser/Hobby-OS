@@ -26,6 +26,8 @@ PCB::PCB(uint64_t entry, PMT* pmt, bool usermode) :
     m_waitSem(Semaphore(0)),
     m_tidAddress(0),
     m_sigMask(0),
+    m_restoreSigMask(0),
+    m_hasRestoreSigMask(false),
     m_signalHandler(nullptr),
     m_lock(Lock())
 {

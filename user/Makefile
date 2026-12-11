@@ -3,7 +3,7 @@ CC   := $(ARCH)-gcc
 LD   := $(ARCH)-ld
 
 ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
-EXTERNAL_DIR := $(ROOT_DIR)/external
+EXTERNAL_DIR := $(ROOT_DIR)/extern
 LIBC_DIR := $(EXTERNAL_DIR)/libc
 
 MUSL_CC := $(LIBC_DIR)/bin/riscv64-linux-musl-gcc

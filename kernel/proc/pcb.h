@@ -6,6 +6,7 @@
 #include "../mm/vm/pmt.h"
 #include "sync/sem.h"
 #include "signal/signal_handler.h"
+#include "fp/fpstate.h"
 
 enum class ProcState {
     READY,
@@ -82,6 +83,11 @@ protected:
 
     static void pcbEntry();
     static void switchContext(Context* current, Context* next);
+    static void switchFp(PCB* from, PCB* to);
+
+    void syncFp();
+    void loadFp();
+    void resetFp();
 
     static PCB* s_running;
     static time_t s_timeSliceCounter;
@@ -89,6 +95,7 @@ protected:
     pid_t m_pid;
     ProcState m_state;
     Context m_context;
+    FpState m_fp;
     TrapFrame* m_trapFrame;
     uint8_t* m_kstack;
     uint8_t* m_ustack;

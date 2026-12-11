@@ -3,6 +3,7 @@
 
 #include "../../types.h"
 #include "../../trap/trapframe.h"
+#include "../fp/fpstate.h"
 
 static constexpr int SIGHUP =  1;
 static constexpr int SIGINT =  2;
@@ -64,6 +65,7 @@ struct SignalFrame {
     uint64_t t3, t4, t5, t6;
     uint64_t kstack;
     uint64_t saved_mask;
+    FpState fp;
 };
 
 inline SigDefaultAction sigDefaultAction(int signum) {

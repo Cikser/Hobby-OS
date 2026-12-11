@@ -30,6 +30,7 @@ PCB::PCB(uint64_t entry, PMT* pmt, bool usermode) :
     m_lock(Lock())
 {
     m_kstack = nullptr;
+    memset(&m_fp, 0, sizeof(m_fp));
     s_pidLock.acquire();
     m_pid = s_pid++;
     s_pidLock.release();
@@ -123,7 +124,36 @@ void PCB::dispatch() {
         next->m_trapFrame->kstack = (uint64_t)next->m_kstack + KERNEL_STACK_SIZE;
     }
 
+    if (next != current)
+        switchFp(current, next);
     switchContext(&current->m_context, &next->m_context);
+}
+
+void PCB::switchFp(PCB* from, PCB* to) {
+    if (from->m_usermode && RiscV::fpDirty()) {
+        fp_save(&from->m_fp);
+        RiscV::fpMarkClean();
+    }
+    if (to->m_usermode) {
+        fp_load(&to->m_fp);
+        RiscV::fpMarkClean();
+    }
+}
+
+void PCB::syncFp() {
+    if (!RiscV::fpDirty()) return;
+    fp_save(&m_fp);
+    RiscV::fpMarkClean();
+}
+
+void PCB::loadFp() {
+    fp_load(&m_fp);
+    RiscV::fpMarkClean();
+}
+
+void PCB::resetFp() {
+    memset(&m_fp, 0, sizeof(m_fp));
+    loadFp();
 }
 
 void PCB::sleep(time_t sleepTime) {

@@ -189,6 +189,8 @@ void SignalHandler::signalDispatch(TrapFrame* tf) {
     frame.t6 = tf->t6;
     frame.kstack = tf->kstack;
     frame.saved_mask = threadMask;
+    PCB::running()->syncFp();
+    frame.fp = PCB::running()->m_fp;
 
     RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
     uint64_t newSp = tf->sp;

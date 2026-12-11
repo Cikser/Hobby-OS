@@ -123,7 +123,6 @@ private:
     friend class PCBGarbage;
     friend class SyscallHandler;
 
-    static constexpr uint32_t MAX_FDS = 16;
     static constexpr uint64_t HEAP_START = 0x1000000;
 
     static KMemCache<Process>* s_cache;
@@ -141,7 +140,6 @@ private:
 
     Thread* m_threads;
     Process* m_parent;
-    File* m_fds[MAX_FDS]{};
     SegmentTable* m_segTable;
     uint32_t m_cwdInode;
     char* m_cwdPath;

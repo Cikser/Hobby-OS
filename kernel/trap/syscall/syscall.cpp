@@ -262,6 +262,8 @@ uint64_t SyscallHandler::sys_clone(TrapFrame* tf) {
                                        setParentTid, setChildTid, clearTid);
         if (!t) return (uint64_t)-1;
         memcpy(t->m_trapFrame, tf, sizeof(TrapFrame));
+        PCB::running()->syncFp();
+        t->m_fp = PCB::running()->m_fp;
         t->m_trapFrame->sepc = entry;
         t->m_trapFrame->sp = childStack;
         if (flags & CLONE_SETTLS)
@@ -1315,6 +1317,8 @@ uint64_t SyscallHandler::sys_rt_sigreturn(TrapFrame* tf) {
     tf->kstack = frame.kstack;
 
     PCB::running()->m_sigMask = frame.saved_mask;
+    PCB::running()->m_fp = frame.fp;
+    PCB::running()->loadFp();
 
     return tf->a0;
 }

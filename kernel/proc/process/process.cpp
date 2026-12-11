@@ -281,6 +281,8 @@ Process* Process::fork() {
     child->m_sigMask = m_sigMask;
 
     memcpy(child->m_trapFrame, m_trapFrame, sizeof(TrapFrame));
+    PCB::running()->syncFp();
+    child->m_fp = PCB::running()->m_fp;
     child->m_entry = m_trapFrame->sepc;
     child->m_trapFrame->a0 = 0;
     child->m_trapFrame->kstack = (uint64_t)child->m_kstack + KERNEL_STACK_SIZE;
@@ -355,6 +357,7 @@ int Process::exec(const char* elfPath, char* argv[], char* envp[]) {
     m_trapFrame->kstack = oldKstack;
     m_trapFrame->sepc = info->entry;
     m_trapFrame->sp = initialSp;
+    PCB::running()->resetFp();
 
     m_entry = info->entry;
     MemoryAllocator::kfree(info);

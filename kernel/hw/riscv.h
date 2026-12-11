@@ -25,6 +25,8 @@ public:
     static void mc_sie(uint64_t mask);
     static uint64_t r_sie();
     static void w_sie(uint64_t value);
+    static bool fpDirty();
+    static void fpMarkClean();
     static void ms_sip(uint64_t mask);
     static void mc_sip(uint64_t mask);
     static uint64_t r_sip();
@@ -41,6 +43,9 @@ public:
         SSTATUS_SIE = 1 << 1,
         SSTATUS_SPIE = 1 << 5,
         SSTATUS_SPP = 1 << 8,
+        SSTATUS_FS = 3 << 13,
+        SSTATUS_FS_CLEAN = 2 << 13,
+        SSTATUS_FS_DIRTY = 3 << 13,
         SSTATUS_SUM = 1 << 18
     };
 
@@ -70,6 +75,14 @@ inline void RiscV::loadSatp(uint64_t pmtAddress){
     uint64_t satp_value = makeSatp(pmtAddress);
     __asm__ volatile("csrw satp, %0" :: "r"(satp_value));
     flushTLB();
+}
+
+inline bool RiscV::fpDirty(){
+    return (r_sstatus() & SSTATUS_FS) == SSTATUS_FS_DIRTY;
+}
+
+inline void RiscV::fpMarkClean(){
+    w_sstatus((r_sstatus() & ~(uint64_t)SSTATUS_FS) | SSTATUS_FS_CLEAN);
 }
 
 inline void RiscV::flushTLB(){

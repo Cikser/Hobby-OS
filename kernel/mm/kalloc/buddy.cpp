@@ -102,11 +102,29 @@ int getOrder(size_t size) {
 void Buddy::free(void* ptr, size_t size) {
     m_lock.acquire();
 
-    int block = ptrToBlock(ptr);
-    int entry = getOrder(size);
+    release(ptrToBlock(ptr), getOrder(size));
+
+    m_lock.release();
+}
+
+void Buddy::release(int block, int entry) {
     putBlock(entry, block);
     merge(entry);
     m_freeSpace += (uint64_t)PAGE_SIZE << entry;
+}
+
+void Buddy::trim(void* ptr, size_t size) {
+    m_lock.acquire();
+
+    int block = ptrToBlock(ptr);
+    uint64_t total = 1ULL << getOrder(size);
+    uint64_t offset = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    while (offset < total) {
+        int order = 0;
+        while (!(offset & (1ULL << order))) order++;
+        release(block + offset, order);
+        offset += 1ULL << order;
+    }
 
     m_lock.release();
 }

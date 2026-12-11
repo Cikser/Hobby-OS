@@ -111,10 +111,10 @@ void Process::clear() {
         m_cwdPath = nullptr;
     }
     freeExecInfo();
-    /*if (m_signalHandler && m_signalHandler->release()) {
-        delete m_signalHandler;
+    if (m_signalHandler) {
+        if (m_signalHandler->release()) delete m_signalHandler;
         m_signalHandler = nullptr;
-    }*/
+    }
 }
 
 uint64_t Process::setupInitialStack(const char* path, const ElfLoadInfo& elfInfo, uint8_t* randomBytes16,
@@ -619,7 +619,9 @@ int Process::munmap(uint64_t addr, uint64_t length) const {
     if (!m_mmap) return -1;
     m_spaceLock.acquire();
     int ret = m_mmap->unmap(addr, length);
+    m_pmt->clean();
     m_spaceLock.release();
+    RiscV::flushTLB();
     return ret;
 }
 
@@ -636,6 +638,7 @@ uint64_t Process::mremap(uint64_t oldAddr, uint64_t oldLength, uint64_t newLengt
     if (!m_mmap) return (uint64_t)-12;
     m_spaceLock.acquire();
     uint64_t ret = m_mmap->remap(oldAddr, oldLength, newLength, flags, newAddr);
+    m_pmt->clean();
     m_spaceLock.release();
     RiscV::flushTLB();
     return ret;
@@ -899,6 +902,8 @@ bool Process::hasPendingSignal() const {
 
 bool Process::signalIgnored(int signum) const {
     if (PCB::running()->m_sigMask & sigBit(signum)) return true;
+
+    if (!m_signalHandler) return false;
 
     SignalAction action;
     m_signalHandler->getAction(signum, &action);

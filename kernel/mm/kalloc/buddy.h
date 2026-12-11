@@ -11,6 +11,7 @@ public:
     static void init();
     static void* alloc(size_t size, uint64_t reserve = 0);
     static void free(void* ptr, size_t size);
+    static void trim(void* ptr, size_t size);
 
     static void print();
 
@@ -33,6 +34,7 @@ private:
     static void putAtBlock(const uint64_t block, const int value) { *(int*)blockToPtr(block) = value; }
     static int getAtBlock(const uint64_t block) { return *(int*)blockToPtr(block); }
 
+    static void release(int block, int entry);
     static void merge(int entry);
     static void putBlock(int entry, int block);
 

@@ -16,6 +16,7 @@ public:
     static void kfreePages(void* ptr, uint32_t count);
     static void* kallocUserPage();
     static void* kallocUserPages(uint32_t count);
+    static void* kallocUserPagesExact(uint32_t count);
 
     static void* kmalloc(size_t size);
     static void kfree(void* ptr);

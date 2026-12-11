@@ -39,6 +39,12 @@ void* MemoryAllocator::kallocUserPages(uint32_t count) {
     return Buddy::alloc(count * MemoryLayout::PAGE_SIZE, KERNEL_RESERVE_PAGES * MemoryLayout::PAGE_SIZE);
 }
 
+void* MemoryAllocator::kallocUserPagesExact(uint32_t count) {
+    void* ptr = kallocUserPages(count);
+    if (ptr) Buddy::trim(ptr, count * MemoryLayout::PAGE_SIZE);
+    return ptr;
+}
+
 void *MemoryAllocator::kmalloc(size_t size) {
     if (size == 0) return nullptr;
     if (size > 1 << (SMB_START_POW + SMB_SIZE - 1))

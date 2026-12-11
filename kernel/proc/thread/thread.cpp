@@ -77,6 +77,10 @@ void Thread::clear() {
     }
     if (m_ustack)
         MemoryAllocator::kfreePages(m_ustack,USER_STACK_SIZE / MemoryLayout::PAGE_SIZE);
+    if (m_signalHandler) {
+        if (m_signalHandler->release()) delete m_signalHandler;
+        m_signalHandler = nullptr;
+    }
     PCB::clear();
 }
 

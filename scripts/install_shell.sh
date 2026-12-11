@@ -22,6 +22,36 @@ fi
 
 cd "$SHELL_DIR"
 
+echo "==> Patching top to use the alternate screen..."
+git checkout -- procps/top.c
+git apply - << 'PATCH'
+diff --git a/procps/top.c b/procps/top.c
+index ff77542..ffab73b 100644
+--- a/procps/top.c
++++ b/procps/top.c
+@@ -763,8 +763,11 @@ static void clearmems(void)
+ #if ENABLE_FEATURE_TOP_INTERACTIVE
+ static void reset_term(void)
+ {
+-	if (!OPT_BATCH_MODE)
++	if (!OPT_BATCH_MODE) {
++		fflush_all();
++		full_write1_str(ESC"[?1049l");
+ 		tcsetattr_stdin_TCSANOW(&initial_settings);
++	}
+ }
+ 
+ static void sig_catcher(int sig)
+@@ -1195,6 +1198,7 @@ int top_main(int argc UNUSED_PARAM, char **argv)
+ 		/* Turn on unbuffered input; turn off echoing, ^C ^Z etc */
+ 		set_termios_to_raw(STDIN_FILENO, &initial_settings, TERMIOS_CLEAR_ISIG);
+ 		die_func = reset_term;
++		full_write1_str(ESC"[?1049h");
+ 	}
+ 
+ 	bb_signals(BB_FATAL_SIGS, sig_catcher);
+PATCH
+
 rm -f .config .config.old
 
 echo "==> Generating allnoconfig baseline (nothing enabled)..."
@@ -88,6 +118,7 @@ CONFIG_GZIP
 CONFIG_GUNZIP
 CONFIG_PS
 CONFIG_TOP
+CONFIG_FEATURE_TOP_INTERACTIVE
 CONFIG_FREE
 CONFIG_UPTIME
 CONFIG_PGREP
@@ -120,7 +151,7 @@ echo "==> Resolving dependencies..."
 yes "" | make ARCH=riscv CROSS_COMPILE="riscv64-linux-musl-" oldconfig > /dev/null
 
 echo "==> Verifying required applets are enabled..."
-REQUIRED_SYMS="CONFIG_STATIC CONFIG_FEATURE_EDITING CONFIG_ASH CONFIG_ECHO CONFIG_CAT CONFIG_LS CONFIG_MKDIR CONFIG_TOUCH CONFIG_PWD CONFIG_TRUE CONFIG_FALSE CONFIG_RM CONFIG_CP CONFIG_MV"
+REQUIRED_SYMS="CONFIG_STATIC CONFIG_FEATURE_TOP_INTERACTIVE CONFIG_FEATURE_EDITING CONFIG_ASH CONFIG_ECHO CONFIG_CAT CONFIG_LS CONFIG_MKDIR CONFIG_TOUCH CONFIG_PWD CONFIG_TRUE CONFIG_FALSE CONFIG_RM CONFIG_CP CONFIG_MV"
 MISSING=0
 for sym in $REQUIRED_SYMS; do
   if ! grep -qxF "${sym}=y" .config; then

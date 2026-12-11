@@ -226,7 +226,7 @@ Process* Process::createInit(const char* path) {
 
     char* default_envp[] = {
         (char*)"PATH=/bin:/usr/bin",
-        (char*)"TERM=vt100",
+        (char*)"TERM=xterm-256color",
         (char*)"HOME=/",
         (char*)"PWD=/",
         nullptr

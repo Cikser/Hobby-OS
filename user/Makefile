@@ -22,8 +22,14 @@ shell.elf: ../shell/shell
 tcc.elf: ../tcc/build/target/tcc
 	@cp ../tcc/build/target/tcc tcc.elf
 
+usr.tar: ../tcc/usr/lib/tcc/libtcc1.a
+	@tar -cf usr.tar -C ../tcc/usr include lib share
+
+ldso.elf: ../libc/riscv64-linux-musl/lib/libc.so
+	@$(LIBC_DIR)/bin/riscv64-linux-musl-strip -o ldso.elf ../libc/riscv64-linux-musl/lib/libc.so
+
 nano.elf: ../nano/build-nano/src/nano
 	@$(LIBC_DIR)/bin/riscv64-linux-musl-strip -o nano.elf ../nano/build-nano/src/nano
 
 clean:
-	rm -f *.o *.elf
+	rm -f *.o *.elf *.tar

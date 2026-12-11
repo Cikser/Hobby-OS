@@ -58,8 +58,7 @@ disasm: $(TARGET)
 	@$(OBJDUMP) -d $< > $(DISASM_FILE)
 
 BUSYBOX_CMDS := ls cat echo mkdir rm rmdir touch pwd true false cp mv stat chmod kill sleep time grep head tail wc sort uniq tr cut cmp ln readlink tee xargs find sed awk diff nl dirname basename env printenv timeout nohup tar gzip gunzip printf ps top free uptime pgrep pkill pidof killall pstree
-TCC_ROOT := tcc/usr
-$(DISK_IMG):  user/test.elf user/shell.elf user/tcc.elf user/nano.elf $(TCC_ROOT)/lib/tcc/libtcc1.a
+$(DISK_IMG):  user/test.elf user/shell.elf user/tcc.elf user/nano.elf user/ldso.elf user/usr.tar
 	@echo "Creating disk image: $(DISK_IMG) ($(DISK_SIZE_MB) MB)"
 	@rm -rf $(BUILD_DIR)/kfs_root
 	@mkdir -p $(BUILD_DIR)/kfs_root/subdir
@@ -74,10 +73,10 @@ $(DISK_IMG):  user/test.elf user/shell.elf user/tcc.elf user/nano.elf $(TCC_ROOT
 	@cp user/nano.elf $(BUILD_DIR)/kfs_root/bin/nano
 	@mkdir -p $(BUILD_DIR)/kfs_root/tmp
 	@mkdir -p $(BUILD_DIR)/kfs_root/lib
-	@libc/bin/riscv64-linux-musl-strip -o $(BUILD_DIR)/kfs_root/lib/libc.so libc/riscv64-linux-musl/lib/libc.so
+	@cp user/ldso.elf $(BUILD_DIR)/kfs_root/lib/libc.so
 	@ln -s libc.so $(BUILD_DIR)/kfs_root/lib/ld-musl-riscv64.so.1
 	@mkdir -p $(BUILD_DIR)/kfs_root/usr
-	@cp -r $(TCC_ROOT)/include $(TCC_ROOT)/lib $(TCC_ROOT)/share $(BUILD_DIR)/kfs_root/usr/
+	@tar --no-same-owner -xf user/usr.tar -C $(BUILD_DIR)/kfs_root/usr
 	@# Pravljenje busybox i applet symlink-ova ka /bin/sh
 	@ln -s sh $(BUILD_DIR)/kfs_root/bin/busybox
 	@for cmd in $(BUSYBOX_CMDS); do \
@@ -99,9 +98,11 @@ user/tcc.elf:
 user/nano.elf:
 	@$(MAKE) -C user nano.elf
 
-$(TCC_ROOT)/lib/tcc/libtcc1.a:
-	@echo "tcc sysroot not found in $(TCC_ROOT), run: ./scripts/install_tcc.sh"
-	@false
+user/ldso.elf:
+	@$(MAKE) -C user ldso.elf
+
+user/usr.tar:
+	@$(MAKE) -C user usr.tar
 
 disk-img: $(DISK_IMG)
 

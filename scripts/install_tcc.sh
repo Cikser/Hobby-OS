@@ -9,6 +9,7 @@ SRC_DIR="$TCC_DIR/tinycc-src"
 BUILD_DIR="$TCC_DIR/build"
 ROOT_DIR="$TCC_DIR/usr"
 USER_ELF="$PROJECT_DIR/user/tcc.elf"
+USER_USR="$PROJECT_DIR/user/usr.tar"
 
 TCC_REF="${TCC_REF:-79ba990875c3c316f8cd06672896063e38f40887}"
 TCC_REPOS="https://github.com/TinyCC/tinycc.git https://repo.or.cz/tinycc.git"
@@ -215,8 +216,12 @@ if ! echo "$SMOKE_INFO" | grep -q "Type:.*EXEC" || echo "$SMOKE_INFO" | grep -qE
 fi
 echo "==> Smoke test: riscv64-tcc linked a static hello world against the installed tree."
 
+echo "==> Packing the guest /usr tree into $USER_USR..."
+tar -cf "$USER_USR" -C "$ROOT_DIR" include lib share
+
 echo "==> Build successful!"
 echo "    disk image tcc:  $USER_ELF"
+echo "    disk image /usr: $USER_USR"
 echo "    tcc binary:      $ROOT_DIR/bin/tcc"
 echo "    support files:   $ROOT_DIR/lib (crt files, libc.a, tcc/libtcc1.a, tcc/include)"
 echo "    musl headers:    $ROOT_DIR/include"

@@ -63,7 +63,7 @@ A steadily growing Linux-compatible syscall table, including (non-exhaustive): `
 
 ### Userspace Toolchain Setup
 
-Before the first build, set up the musl cross-compiler, BusyBox, TinyCC and nano — **`install_musl.sh` must be run first**, since every other userspace build depends on the musl toolchain it produces. The other three scripts are independent of each other.
+Before the first build, set up the musl cross-compiler, BusyBox, TinyCC, nano and the dynamic linker — **`install_musl.sh` must be run first**, since every other userspace build depends on the musl toolchain it produces. The other four scripts are independent of each other.
 
 ```bash
 ./scripts/install_musl.sh
@@ -78,12 +78,17 @@ Builds BusyBox against the toolchain installed above. The applets, `ash` line ed
 ```bash
 ./scripts/install_tcc.sh
 ```
-Builds [TinyCC](https://bellard.org/tcc/) for the guest (pinned commit, override with `TCC_REF`) into `tcc/`. The compiler defaults to static linking against musl, and `tcc/usr/{include,lib,share}` is copied to `/usr` on the disk image (with the compiler itself at `/bin/tcc`) so programs can be compiled and linked inside the guest. The script patches TinyCC's riscv64 linker to accept the absolute `HI20`/`LO12` relocations used by musl's non-PIC `libc.a`.
+Builds [TinyCC](https://bellard.org/tcc/) for the guest (pinned commit, override with `TCC_REF`) into `tcc/`. The compiler defaults to static linking against musl, and the `tcc/usr/{include,lib,share}` tree is packed into `user/usr.tar`, which is unpacked into `/usr` on the disk image (with the compiler itself at `/bin/tcc`) so programs can be compiled and linked inside the guest. The script patches TinyCC's riscv64 linker to accept the absolute `HI20`/`LO12` relocations used by musl's non-PIC `libc.a`.
 
 ```bash
 ./scripts/install_nano.sh
 ```
 Cross-builds ncurses 6.5 (static, wide-character) and GNU nano 8.6, and writes `user/nano.elf`. The terminal descriptions for `vt100`, `linux`, `xterm`, `xterm-256color` and `screen` are compiled into ncurses, so no terminfo files are needed on the disk image. The kernel starts init with `TERM=xterm-256color`.
+
+```bash
+./scripts/install_dynlink.sh
+```
+Verifies the shared musl `libc.so` produced by the toolchain (RISC-V `ET_DYN` with an entry point and `dlopen`) and writes the stripped result to `user/ldso.elf`. `make` installs it on the disk image as `/lib/libc.so`, with `/lib/ld-musl-riscv64.so.1` linked to it. Dependencies of a program can be listed with `/lib/ld-musl-riscv64.so.1 --list <program>`.
 
 ### Build the kernel and disk image
 ```bash
@@ -154,7 +159,7 @@ user/         # userspace regression suite (test.c) and rules that stage the Bus
 shell/        # BusyBox source/build output, created by scripts/install_shell.sh
 tcc/          # TinyCC source, build and guest /usr tree, created by scripts/install_tcc.sh
 nano/         # nano and ncurses sources, builds and sysroot, created by scripts/install_nano.sh
-scripts/      # userspace setup scripts (musl cross-compiler, BusyBox, TinyCC, nano)
+scripts/      # userspace setup scripts (musl cross-compiler, BusyBox, TinyCC, nano, dynamic linker)
 libc/         # riscv64-linux-musl cross toolchain, created by scripts/install_musl.sh
 kernel.ld     # kernel linker script
 Makefile      # top-level build (kernel + userspace + disk image)

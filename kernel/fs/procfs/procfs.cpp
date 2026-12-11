@@ -3,6 +3,7 @@
 #include "../../mm/kalloc/kalloc.h"
 #include "../../proc/process/process.h"
 #include "../../trap/trap.h"
+#include "../../hw/clock.h"
 
 static constexpr uint32_t S_IFDIR = 0040000;
 static constexpr uint32_t S_IFREG = 0100000;
@@ -235,7 +236,7 @@ int ProcInode::generate(char* buf, uint64_t cap) {
         tb.str("cpu0 ").u64(user).str(" 0 ").u64(sys).chr(' ').u64(idle).str(" 0 0 0 0 0 0\n");
         uint32_t running = 0;
         uint32_t total = Process::count(&running);
-        tb.str("btime 0\n");
+        tb.str("btime ").u64(Clock::bootRealtimeSec()).chr('\n');
         tb.str("processes ").u64(total).chr('\n');
         tb.str("procs_running ").u64(running).chr('\n');
         tb.str("procs_blocked 0\n");
@@ -258,7 +259,7 @@ int ProcInode::generate(char* buf, uint64_t cap) {
         return (int)tb.len();
     }
     case ProcFs::UPTIME_INO: {
-        uint64_t ms = (uint64_t)TrapHandler::getTicks();
+        uint64_t ms = Clock::monotonicNs() / 1000000;
         CpuTicks t = TrapHandler::cpuTicks();
         tb.fixed2(ms, 1000).chr(' ').fixed2(t.idle, 1000).chr('\n');
         return (int)tb.len();

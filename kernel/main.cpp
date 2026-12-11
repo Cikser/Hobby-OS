@@ -1,6 +1,7 @@
 #include "fs/vfs.h"
 #include "mm/kalloc/kalloc.h"
 #include "hw/riscv.h"
+#include "hw/clock.h"
 #include "io/disk/disk.h"
 #include "trap/trap.h"
 #include "proc/process/process.h"
@@ -10,6 +11,7 @@
 #include "proc/scheduler.h"
 
 int main() {
+	Clock::init();
 	TrapHandler::init();
 	Console::init();
 	MemoryAllocator::init();

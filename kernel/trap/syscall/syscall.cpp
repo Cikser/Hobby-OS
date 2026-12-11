@@ -12,6 +12,7 @@
 #include "../../proc/thread/thread.h"
 #include "../../fs/pipe/pipe.h"
 #include "../../io/terminal/termios.h"
+#include "../../hw/clock.h"
 
 static constexpr int LINUX_EFAULT = 14;
 static constexpr int LINUX_ENOENT = 2;
@@ -590,19 +591,51 @@ struct timespec {
     time_t tv_nsec;
 };
 
+static constexpr int32_t LINUX_CLOCK_REALTIME = 0;
+static constexpr int32_t LINUX_CLOCK_MONOTONIC = 1;
+static constexpr int32_t LINUX_CLOCK_PROCESS_CPUTIME_ID = 2;
+static constexpr int32_t LINUX_CLOCK_THREAD_CPUTIME_ID = 3;
+static constexpr int32_t LINUX_CLOCK_MONOTONIC_RAW = 4;
+static constexpr int32_t LINUX_CLOCK_REALTIME_COARSE = 5;
+static constexpr int32_t LINUX_CLOCK_MONOTONIC_COARSE = 6;
+static constexpr int32_t LINUX_CLOCK_BOOTTIME = 7;
+
+static constexpr uint64_t TICK_NS = 1000000;
+
+static bool clockNs(int32_t clockid, uint64_t* ns) {
+    switch (clockid) {
+        case LINUX_CLOCK_REALTIME:
+        case LINUX_CLOCK_REALTIME_COARSE:
+            *ns = Clock::realtimeNs();
+            return true;
+        case LINUX_CLOCK_MONOTONIC:
+        case LINUX_CLOCK_MONOTONIC_RAW:
+        case LINUX_CLOCK_MONOTONIC_COARSE:
+        case LINUX_CLOCK_BOOTTIME:
+            *ns = Clock::monotonicNs();
+            return true;
+        case LINUX_CLOCK_PROCESS_CPUTIME_ID:
+        case LINUX_CLOCK_THREAD_CPUTIME_ID:
+            *ns = PCB::runningProcess()->cpuTicks() * TICK_NS;
+            return true;
+        default:
+            return false;
+    }
+}
+
 uint64_t SyscallHandler::sys_clock_gettime(TrapFrame* tf) {
     auto clockid = (int32_t)tf->a0;
     auto* ts = (timespec*)tf->a1;
-    if (!ts) return -1;
 
-    if (!PCB::runningProcess()->checkOperation((uint64_t)ts, sizeof(timespec), SegmentDesc::SEG_W))
-        return -1;
+    uint64_t ns = 0;
+    if (!clockNs(clockid, &ns)) return (uint64_t)-LINUX_EINVAL;
 
-    uint64_t ms = TrapHandler::getTicks();
+    if (!ts || !PCB::runningProcess()->checkOperation((uint64_t)ts, sizeof(timespec), SegmentDesc::SEG_W))
+        return (uint64_t)-LINUX_EFAULT;
 
     RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
-    ts->tv_sec = ms / 1000;
-    ts->tv_nsec = (ms % 1000) * 1000000LL;
+    ts->tv_sec = ns / 1000000000ULL;
+    ts->tv_nsec = ns % 1000000000ULL;
     RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
 
     return 0;
@@ -667,7 +700,7 @@ uint64_t SyscallHandler::sys_sysinfo(TrapFrame* tf) {
 
     linux_sysinfo k;
     memset(&k, 0, sizeof(k));
-    k.uptime = (int64_t)(TrapHandler::getTicks() / 1000);
+    k.uptime = (int64_t)(Clock::monotonicNs() / 1000000000ULL);
     k.totalram = MemoryAllocator::totalPages();
     k.freeram = MemoryAllocator::freePages();
     k.procs = (uint16_t)Process::count();
@@ -787,16 +820,23 @@ uint64_t SyscallHandler::sys_nanosleep(TrapFrame* tf) {
 }
 
 uint64_t SyscallHandler::sys_clock_getres(TrapFrame* tf) {
+    auto clockid = (int32_t)tf->a0;
     auto* res = (timespec*)tf->a1;
+
+    uint64_t ns = 0;
+    if (!clockNs(clockid, &ns)) return (uint64_t)-LINUX_EINVAL;
 
     if (!res) return 0;
 
     if (!PCB::runningProcess()->checkOperation((uint64_t)res, sizeof(timespec), SegmentDesc::SEG_W))
-        return (uint64_t)-1;
+        return (uint64_t)-LINUX_EFAULT;
+
+    bool precise = clockid == LINUX_CLOCK_REALTIME || clockid == LINUX_CLOCK_MONOTONIC ||
+                   clockid == LINUX_CLOCK_MONOTONIC_RAW || clockid == LINUX_CLOCK_BOOTTIME;
 
     RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
     res->tv_sec = 0;
-    res->tv_nsec = 1000000;
+    res->tv_nsec = precise ? (int64_t)Clock::NS_PER_TICK : (int64_t)TICK_NS;
     RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
 
     return 0;
@@ -1148,13 +1188,13 @@ uint64_t SyscallHandler::sys_gettimeofday(TrapFrame* tf) {
     if (!tv) return 0;
 
     if (!PCB::runningProcess()->checkOperation((uint64_t)tv, sizeof(timeval_t), SegmentDesc::SEG_W))
-        return (uint64_t)-1;
+        return (uint64_t)-LINUX_EFAULT;
 
-    uint64_t ms = TrapHandler::getTicks();
+    uint64_t ns = Clock::realtimeNs();
 
     RiscV::ms_sstatus(RiscV::SSTATUS_SUM);
-    tv->tv_sec  = (int64_t)(ms / 1000);
-    tv->tv_usec = (int64_t)((ms % 1000) * 1000);
+    tv->tv_sec  = (int64_t)(ns / 1000000000ULL);
+    tv->tv_usec = (int64_t)((ns % 1000000000ULL) / 1000);
     RiscV::mc_sstatus(RiscV::SSTATUS_SUM);
 
     return 0;

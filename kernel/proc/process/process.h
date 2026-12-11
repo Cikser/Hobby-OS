@@ -111,6 +111,7 @@ public:
     static uint32_t count(uint32_t* running = nullptr);
 
     void accountTick(bool user) { if (user) m_utime++; else m_stime++; }
+    uint64_t cpuTicks() const { return m_utime + m_stime; }
 
     static void signalProcessGroup(pid_t pgid, int signum);
     static bool orphanedPgrp(pid_t pgid);

@@ -5243,6 +5243,115 @@ static void test_flush_icache(void) {
     munmap(rw, 4096);
 }
 
+/* ------------------------------------------------------------------ */
+/*  112. wall clock and clock ids                                       */
+/* ------------------------------------------------------------------ */
+
+static int64_t ts_ns(const struct timespec* t) {
+    return (int64_t)t->tv_sec * 1000000000LL + (int64_t)t->tv_nsec;
+}
+
+static int64_t abs64(int64_t v) {
+    return v < 0 ? -v : v;
+}
+
+static void test_wall_clock(void) {
+    section("112. wall clock and clock ids");
+
+    struct timespec rt, mono;
+    int ok = clock_gettime(CLOCK_REALTIME, &rt) == 0 && clock_gettime(CLOCK_MONOTONIC, &mono) == 0;
+    check(ok, "read CLOCK_REALTIME and CLOCK_MONOTONIC");
+    printf("    realtime=%lld.%09ld monotonic=%lld.%09ld\n",
+           (long long)rt.tv_sec, (long)rt.tv_nsec, (long long)mono.tv_sec, (long)mono.tv_nsec);
+    check(rt.tv_sec > 1700000000LL, "CLOCK_REALTIME is a real date");
+    check(rt.tv_sec > mono.tv_sec + 1000000, "CLOCK_REALTIME is far ahead of CLOCK_MONOTONIC");
+    check(rt.tv_nsec >= 0 && rt.tv_nsec < 1000000000L && mono.tv_nsec >= 0 && mono.tv_nsec < 1000000000L,
+          "tv_nsec stays below one second");
+    check(time(NULL) - rt.tv_sec >= 0 && time(NULL) - rt.tv_sec < 2, "time() agrees with CLOCK_REALTIME");
+
+    struct timespec r1, r2, m1, m2;
+    clock_gettime(CLOCK_REALTIME, &r1);
+    clock_gettime(CLOCK_MONOTONIC, &m1);
+    struct timespec req = { 0, 50 * 1000000L };
+    nanosleep(&req, NULL);
+    clock_gettime(CLOCK_REALTIME, &r2);
+    clock_gettime(CLOCK_MONOTONIC, &m2);
+    int64_t dr = ts_ns(&r2) - ts_ns(&r1);
+    int64_t dm = ts_ns(&m2) - ts_ns(&m1);
+    check(dr >= 40000000LL && dm >= 40000000LL, "both clocks advance across a 50 ms sleep");
+    check(abs64(dr - dm) < 5000000LL, "realtime and monotonic advance in step");
+    check(dm < 500000000LL, "a 50 ms sleep does not take half a second");
+
+    struct timeval tv;
+    check(syscall(SYS_gettimeofday, &tv, (void*)0) == 0, "raw gettimeofday returns 0");
+    clock_gettime(CLOCK_REALTIME, &rt);
+    int64_t tv_ns = (int64_t)tv.tv_sec * 1000000000LL + (int64_t)tv.tv_usec * 1000LL;
+    check(tv.tv_usec >= 0 && tv.tv_usec < 1000000 && abs64(ts_ns(&rt) - tv_ns) < 1000000000LL,
+          "gettimeofday agrees with CLOCK_REALTIME");
+
+    int ids[] = { CLOCK_MONOTONIC_RAW, CLOCK_REALTIME_COARSE, CLOCK_MONOTONIC_COARSE, CLOCK_BOOTTIME };
+    ok = 1;
+    for (int i = 0; i < 4; i++) {
+        struct timespec t;
+        if (clock_gettime(ids[i], &t) != 0 || t.tv_sec < 0) ok = 0;
+    }
+    check(ok, "RAW, COARSE and BOOTTIME clocks are readable");
+
+    struct timespec junk;
+    errno = 0;
+    check(clock_gettime(12345, &junk) == -1 && errno == EINVAL, "clock_gettime with an unknown id is EINVAL");
+    errno = 0;
+    check(clock_gettime(-1, &junk) == -1 && errno == EINVAL, "clock_gettime with a negative id is EINVAL");
+    errno = 0;
+    check(clock_getres(12345, &junk) == -1 && errno == EINVAL, "clock_getres with an unknown id is EINVAL");
+    errno = 0;
+    check(clock_gettime(CLOCK_REALTIME, (struct timespec*)0x8) == -1 && errno == EFAULT,
+          "clock_gettime with a bad pointer is EFAULT");
+
+    struct timespec res;
+    check(clock_getres(CLOCK_REALTIME, &res) == 0 && res.tv_sec == 0 && res.tv_nsec > 0 && res.tv_nsec <= 1000000,
+          "CLOCK_REALTIME resolution is at most 1 ms");
+    check(clock_getres(CLOCK_PROCESS_CPUTIME_ID, &res) == 0 && res.tv_nsec > 0, "CPU time clock has a resolution");
+
+    struct timespec c1, c2, c3, w1, w2;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c1);
+    clock_gettime(CLOCK_MONOTONIC, &w1);
+    volatile long spin = 0;
+    for (long i = 0; i < 10000000L; i++) spin++;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c2);
+    clock_gettime(CLOCK_MONOTONIC, &w2);
+    int64_t cpu = ts_ns(&c2) - ts_ns(&c1);
+    int64_t wall = ts_ns(&w2) - ts_ns(&w1);
+    printf("    spin: cpu=%lld ns wall=%lld ns\n", (long long)cpu, (long long)wall);
+    check(cpu > 0, "CLOCK_PROCESS_CPUTIME_ID advances while computing");
+    check(cpu <= wall + 5000000LL, "CPU time does not exceed wall time");
+
+    nanosleep(&req, NULL);
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c3);
+    check(ts_ns(&c3) - ts_ns(&c2) < 25000000LL, "sleeping does not consume CPU time");
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c3);
+    check(ts_ns(&c3) > 0 && ts_ns(&c3) < ts_ns(&w2), "CLOCK_THREAD_CPUTIME_ID is readable and below uptime");
+    check(clock() > 0 && clock() < (clock_t)(ts_ns(&w2) / 1000), "clock() reports CPU time, not uptime");
+
+    struct sysinfo si;
+    clock_gettime(CLOCK_MONOTONIC, &m1);
+    check(sysinfo(&si) == 0 && abs64((int64_t)si.uptime - (int64_t)m1.tv_sec) <= 1, "sysinfo uptime follows CLOCK_MONOTONIC");
+
+    char buf[1024];
+    int n = read_small("/proc/uptime", buf, sizeof(buf));
+    clock_gettime(CLOCK_MONOTONIC, &m2);
+    double up = n > 0 ? strtod(buf, NULL) : -1;
+    check(up > 0 && abs64((int64_t)(up * 1000.0) - ts_ns(&m2) / 1000000) < 2000, "/proc/uptime follows CLOCK_MONOTONIC");
+
+    n = read_small("/proc/stat", buf, sizeof(buf));
+    char* b = n > 0 ? strstr(buf, "btime ") : NULL;
+    long long btime = b ? atoll(b + 6) : -1;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    clock_gettime(CLOCK_MONOTONIC, &m2);
+    printf("    btime=%lld\n", btime);
+    check(btime > 1700000000LL && abs64(btime - (rt.tv_sec - m2.tv_sec)) <= 2, "/proc/stat btime is the boot date");
+}
+
 int main(int argc, char** argv) {
     /* unbuffered stdout: output order matches the old raw-write printf,
        and nothing buffered gets duplicated across fork() */
@@ -5368,6 +5477,7 @@ int main(int argc, char** argv) {
     test_mremap_interactions();
     test_chmod();
     test_flush_icache();
+    test_wall_clock();
 
     print_summary();
     return 0;

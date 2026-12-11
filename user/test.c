@@ -4817,6 +4817,256 @@ static void test_tty_interrupted_read(void) {
 /*  main                                                                */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/*  107. mremap: shrink, grow in place, move                            */
+/* ------------------------------------------------------------------ */
+
+#define MR_PAGE 4096UL
+
+static void* mr_anon(size_t len) {
+    return mmap((void*)0, len, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
+static void mr_mark(char* p, int pages) {
+    for (int i = 0; i < pages; i++) {
+        p[i * MR_PAGE] = (char)('a' + i);
+        p[i * MR_PAGE + MR_PAGE - 1] = (char)('A' + i);
+    }
+}
+
+static int mr_marked(const char* p, int from, int to) {
+    for (int i = from; i < to; i++) {
+        if (p[i * MR_PAGE] != (char)('a' + i)) return 0;
+        if (p[i * MR_PAGE + MR_PAGE - 1] != (char)('A' + i)) return 0;
+    }
+    return 1;
+}
+
+static int mr_zeroed(const char* p, size_t len) {
+    for (size_t i = 0; i < len; i++) if (p[i]) return 0;
+    return 1;
+}
+
+static int mr_faults(volatile char* p) {
+    pid_t child = fork();
+    if (child == 0) {
+        *p = 1;
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(child, &st, 0);
+    return WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV;
+}
+
+static void test_mremap_basic(void) {
+    section("107. mremap shrink / grow / move");
+
+    char* a = (char*)mr_anon(8 * MR_PAGE);
+    mr_mark(a, 8);
+    char* r = (char*)mremap(a, 8 * MR_PAGE, 2 * MR_PAGE, 0);
+    check(r == a, "shrink keeps the address");
+    check(mr_marked(a, 0, 2), "shrink keeps the head data");
+    check(mr_faults(a + 2 * MR_PAGE), "shrink unmaps the tail");
+    r = (char*)mremap(a, 2 * MR_PAGE, 2 * MR_PAGE, 0);
+    check(r == a, "same size returns the same address");
+    munmap(a, 2 * MR_PAGE);
+
+    a = (char*)mr_anon(8 * MR_PAGE);
+    mr_mark(a, 8);
+    munmap(a + 4 * MR_PAGE, 4 * MR_PAGE);
+    r = (char*)mremap(a, 4 * MR_PAGE, 8 * MR_PAGE, 0);
+    check(r == a, "grow in place without MAYMOVE");
+    check(mr_marked(a, 0, 4), "grow in place keeps the data");
+    check(mr_zeroed(a + 4 * MR_PAGE, 4 * MR_PAGE), "grown tail is zero filled");
+    a[8 * MR_PAGE - 1] = 9;
+    check(a[8 * MR_PAGE - 1] == 9, "grown tail is writable");
+    munmap(a, 8 * MR_PAGE);
+
+    char* guard = (char*)mr_anon(MR_PAGE);
+    char* b = (char*)mr_anon(2 * MR_PAGE);
+    mr_mark(b, 2);
+    errno = 0;
+    r = (char*)mremap(b, 2 * MR_PAGE, 6 * MR_PAGE, 0);
+    check(r == MAP_FAILED && errno == ENOMEM, "blocked grow without MAYMOVE is ENOMEM");
+    check(mr_marked(b, 0, 2), "failed grow leaves the mapping intact");
+
+    r = (char*)mremap(b, 2 * MR_PAGE, 6 * MR_PAGE, MREMAP_MAYMOVE);
+    check(r != MAP_FAILED && r != b, "blocked grow with MAYMOVE relocates");
+    if (r != MAP_FAILED && r != b) {
+        check(mr_marked(r, 0, 2), "moved mapping keeps the data");
+        check(mr_zeroed(r + 2 * MR_PAGE, 4 * MR_PAGE), "moved mapping tail is zero filled");
+        r[6 * MR_PAGE - 1] = 7;
+        check(r[6 * MR_PAGE - 1] == 7, "moved mapping tail is writable");
+        check(mr_faults(b), "old range is unmapped after the move");
+        munmap(r, 6 * MR_PAGE);
+    }
+    munmap(guard, MR_PAGE);
+}
+
+/* ------------------------------------------------------------------ */
+/*  108. mremap: MREMAP_FIXED, partial ranges, errors                   */
+/* ------------------------------------------------------------------ */
+
+static void test_mremap_fixed(void) {
+    section("108. mremap FIXED / partial range / errors");
+
+    char* t = (char*)mr_anon(16 * MR_PAGE);
+    munmap(t, 16 * MR_PAGE);
+    char* a = (char*)mr_anon(2 * MR_PAGE);
+    mr_mark(a, 2);
+    char* r = (char*)mremap(a, 2 * MR_PAGE, 4 * MR_PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, t);
+    check(r == t, "MREMAP_FIXED lands on the requested address");
+    check(r == t && mr_marked(t, 0, 2), "MREMAP_FIXED keeps the data");
+    check(r == t && mr_zeroed(t + 2 * MR_PAGE, 2 * MR_PAGE), "MREMAP_FIXED grown tail is zero filled");
+    check(mr_faults(a), "MREMAP_FIXED unmaps the old range");
+    munmap(t, 4 * MR_PAGE);
+
+    char* c = (char*)mr_anon(4 * MR_PAGE);
+    memset(c, 'z', 4 * MR_PAGE);
+    a = (char*)mr_anon(2 * MR_PAGE);
+    mr_mark(a, 2);
+    r = (char*)mremap(a, 2 * MR_PAGE, 2 * MR_PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, c);
+    check(r == c, "MREMAP_FIXED over an existing mapping");
+    check(r == c && mr_marked(c, 0, 2), "target range holds the moved data");
+    check(c[2 * MR_PAGE] == 'z' && c[4 * MR_PAGE - 1] == 'z', "rest of the target mapping survives");
+    munmap(c, 4 * MR_PAGE);
+
+    a = (char*)mr_anon(8 * MR_PAGE);
+    mr_mark(a, 8);
+    r = (char*)mremap(a + 2 * MR_PAGE, 2 * MR_PAGE, 4 * MR_PAGE, MREMAP_MAYMOVE);
+    check(r != MAP_FAILED, "move of a range inside a larger mapping");
+    if (r != MAP_FAILED) {
+        check(r[0] == 'c' && r[MR_PAGE - 1] == 'C' && r[MR_PAGE] == 'd' && r[2 * MR_PAGE - 1] == 'D',
+              "partial range data moved");
+        check(mr_zeroed(r + 2 * MR_PAGE, 2 * MR_PAGE), "partial range tail is zero filled");
+        check(mr_marked(a, 0, 2) && mr_marked(a, 4, 8), "pages around the moved range stay put");
+        check(mr_faults(a + 2 * MR_PAGE), "moved range is a hole in the old mapping");
+        munmap(r, 4 * MR_PAGE);
+    }
+    munmap(a, 2 * MR_PAGE);
+    munmap(a + 4 * MR_PAGE, 4 * MR_PAGE);
+
+    a = (char*)mr_anon(2 * MR_PAGE);
+    errno = 0;
+    check(mremap(a + 1, MR_PAGE, MR_PAGE, MREMAP_MAYMOVE) == MAP_FAILED && errno == EINVAL,
+          "unaligned address is EINVAL");
+    errno = 0;
+    check(mremap(a, MR_PAGE, 0, MREMAP_MAYMOVE) == MAP_FAILED && errno == EINVAL,
+          "new size 0 is EINVAL");
+    errno = 0;
+    check(mremap(a, MR_PAGE, MR_PAGE, 0x100) == MAP_FAILED && errno == EINVAL,
+          "unknown flag is EINVAL");
+    errno = 0;
+    check(mremap(a, MR_PAGE, MR_PAGE, MREMAP_FIXED, t) == MAP_FAILED && errno == EINVAL,
+          "FIXED without MAYMOVE is EINVAL");
+    errno = 0;
+    check(mremap(a, 2 * MR_PAGE, 4 * MR_PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, a + MR_PAGE) == MAP_FAILED
+          && errno == EINVAL, "FIXED target overlapping the old range is EINVAL");
+    errno = 0;
+    check(mremap(a - 100 * MR_PAGE, MR_PAGE, MR_PAGE, MREMAP_MAYMOVE) == MAP_FAILED && errno == EFAULT,
+          "unmapped address is EFAULT");
+    munmap(a, 2 * MR_PAGE);
+}
+
+/* ------------------------------------------------------------------ */
+/*  109. partial munmap, mremap with realloc / fork / MAP_SHARED         */
+/* ------------------------------------------------------------------ */
+
+static void test_mremap_interactions(void) {
+    section("109. partial munmap, mremap with realloc / fork / MAP_SHARED");
+
+    char* a = (char*)mr_anon(4 * MR_PAGE);
+    mr_mark(a, 4);
+    munmap(a + MR_PAGE, MR_PAGE);
+    check(a[0] == 'a' && a[2 * MR_PAGE] == 'c' && a[3 * MR_PAGE] == 'd',
+          "munmap of a middle page keeps the neighbours");
+    check(mr_faults(a + MR_PAGE), "munmap of a middle page leaves a hole");
+    munmap(a, MR_PAGE);
+    munmap(a + 2 * MR_PAGE, 2 * MR_PAGE);
+
+    a = (char*)mr_anon(4 * MR_PAGE);
+    mr_mark(a, 4);
+    munmap(a + 2 * MR_PAGE, 2 * MR_PAGE);
+    check(mr_marked(a, 0, 2), "munmap of the tail keeps the head");
+    munmap(a, 2 * MR_PAGE);
+
+    a = (char*)mr_anon(4 * MR_PAGE);
+    mr_mark(a, 4);
+    munmap(a, 2 * MR_PAGE);
+    check(mr_marked(a, 2, 4), "munmap of the head keeps the tail");
+    munmap(a + 2 * MR_PAGE, 2 * MR_PAGE);
+
+    size_t sizes[] = { 400 * 1024, 800 * 1024, 1600 * 1024, 300 * 1024 };
+    size_t cur = 200 * 1024;
+    char* m = (char*)malloc(cur);
+    int ok = m != NULL;
+    if (m) memset(m, 'x', cur);
+    for (int i = 0; ok && i < 4; i++) {
+        m = (char*)realloc(m, sizes[i]);
+        if (!m) { ok = 0; break; }
+        size_t keep = cur < sizes[i] ? cur : sizes[i];
+        for (size_t k = 0; k < keep; k += 509) if (m[k] != 'x') ok = 0;
+        memset(m, 'x', sizes[i]);
+        cur = sizes[i];
+    }
+    check(ok, "realloc chain through large sizes keeps the contents");
+    free(m);
+
+    a = (char*)mr_anon(2 * MR_PAGE);
+    mr_mark(a, 2);
+    char* r = (char*)mremap(a, 2 * MR_PAGE, 4 * MR_PAGE, MREMAP_MAYMOVE);
+    check(r != MAP_FAILED, "mremap before fork");
+    if (r != MAP_FAILED) {
+        r[4 * MR_PAGE - 1] = 'q';
+        pid_t child = fork();
+        if (child == 0) {
+            int good = mr_marked(r, 0, 2) && r[4 * MR_PAGE - 1] == 'q';
+            r[0] = '!';
+            _exit(good ? 0 : 1);
+        }
+        int st = 0;
+        waitpid(child, &st, 0);
+        check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child sees the remapped data");
+        check(mr_marked(r, 0, 2), "child write to the remapped mapping stays private");
+        munmap(r, 4 * MR_PAGE);
+    }
+
+    char* s = (char*)mmap((void*)0, 2 * MR_PAGE, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    mr_mark(s, 2);
+    char* s2 = (char*)mremap(s, 2 * MR_PAGE, 4 * MR_PAGE, MREMAP_MAYMOVE);
+    check(s2 != MAP_FAILED && mr_marked(s2, 0, 2), "MAP_SHARED mapping grows and keeps its data");
+    if (s2 != MAP_FAILED) {
+        check(mr_zeroed(s2 + 2 * MR_PAGE, 2 * MR_PAGE), "MAP_SHARED grown tail is zero filled");
+        pid_t child = fork();
+        if (child == 0) {
+            s2[3 * MR_PAGE] = 'K';
+            s2[0] = 'J';
+            _exit(0);
+        }
+        waitpid(child, NULL, 0);
+        check(s2[3 * MR_PAGE] == 'K' && s2[0] == 'J', "MAP_SHARED grown mapping is shared with the child");
+        munmap(s2, 4 * MR_PAGE);
+    }
+
+    char buf[1024];
+    int n = read_small("/proc/meminfo", buf, sizeof(buf));
+    long before = n > 0 ? meminfo_field(buf, "MemFree") : -1;
+    for (int i = 0; i < 100; i++) {
+        char* q = (char*)mr_anon(16 * MR_PAGE);
+        q[0] = 1;
+        q = (char*)mremap(q, 16 * MR_PAGE, 64 * MR_PAGE, MREMAP_MAYMOVE);
+        q[63 * MR_PAGE] = 1;
+        q = (char*)mremap(q, 64 * MR_PAGE, 8 * MR_PAGE, 0);
+        munmap(q, 8 * MR_PAGE);
+    }
+    n = read_small("/proc/meminfo", buf, sizeof(buf));
+    long after = n > 0 ? meminfo_field(buf, "MemFree") : -1;
+    printf("    MemFree before=%ld kB after=%ld kB\n", before, after);
+    check(before > 0 && after > 0 && before - after < 256, "mmap/mremap/munmap cycles do not leak memory");
+}
+
 int main(int argc, char** argv) {
     /* unbuffered stdout: output order matches the old raw-write printf,
        and nothing buffered gets duplicated across fork() */
@@ -4937,6 +5187,9 @@ int main(int argc, char** argv) {
     test_tty_background();
     test_tty_session();
     test_tty_interrupted_read();
+    test_mremap_basic();
+    test_mremap_fixed();
+    test_mremap_interactions();
 
     print_summary();
     return 0;

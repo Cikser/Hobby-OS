@@ -4,6 +4,7 @@
 #include "../../types.h"
 
 class PMT;
+class VfsInode;
 class SegmentTable;
 class Mmap;
 
@@ -74,6 +75,9 @@ public:
 private:
     static ElfLoadInfo* loadImage(const char* path, PMT* pmt, SegmentTable* segTable,
                                   Mmap* mmap, bool isInterp);
+    static bool canShareSegment(VfsInode* inode, const Elf64ProgramHeader& ph);
+    static bool mapSegmentShared(VfsInode* inode, PMT* pmt, const Elf64ProgramHeader& ph,
+                                 uint64_t vaddrAligned, uint64_t offsetInPage, uint64_t pages);
     static uint32_t flagsToProt(uint32_t flags);
     static bool validateHeader(const Elf64Header& hdr);
     static uint64_t flagsToPte(uint32_t flags);

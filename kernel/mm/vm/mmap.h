@@ -98,6 +98,9 @@ private:
     bool isFree(uint64_t addr, uint64_t len) const;
     int fillFromFile(uint64_t vaStart, uint64_t pages,
                      int fd, uint64_t offset, uint64_t fileLen) const;
+    bool canShareFile(uint32_t flags, int fd, uint64_t offset) const;
+    bool mapFileShared(uint64_t vaStart, uint64_t pages, uint32_t prot,
+                       int fd, uint64_t offset) const;
     void splitAt(uint64_t va);
     void unlinkRegion(MmapRegion* r);
     void appendExtension(MmapRegion* r, uint64_t from, uint64_t to);

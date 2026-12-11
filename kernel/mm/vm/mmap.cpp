@@ -1,4 +1,5 @@
 #include "mmap.h"
+#include "page_cache.h"
 #include "../../fs/file.h"
 #include "../../hw/memlayout.h"
 #include "../../mm/mem.h"
@@ -50,15 +51,22 @@ uint64_t Mmap::map(uint64_t hint, uint64_t length,
 
     uint64_t pteFlags = protToPte(prot);
 
-    if (!mapPages(va, pages, pteFlags))
-        return MMAP_FAILED;
-
-    if (!(flags & MMAP_MAP_ANONYMOUS)) {
-        if (fillFromFile(va, pages, fd, offset, length) < 0) {
-            unmapPhysical(va, va + roundedLen);
+    if (canShareFile(flags, fd, offset)) {
+        if (!mapFileShared(va, pages, prot, fd, offset))
             return MMAP_FAILED;
-        }
         if (prot & MMAP_PROT_EXEC) RiscV::fenceI();
+    }
+    else {
+        if (!mapPages(va, pages, pteFlags))
+            return MMAP_FAILED;
+
+        if (!(flags & MMAP_MAP_ANONYMOUS)) {
+            if (fillFromFile(va, pages, fd, offset, length) < 0) {
+                unmapPhysical(va, va + roundedLen);
+                return MMAP_FAILED;
+            }
+            if (prot & MMAP_PROT_EXEC) RiscV::fenceI();
+        }
     }
 
     auto r = new MmapRegion();
@@ -362,7 +370,6 @@ void Mmap::clear() {
 }
 
 Mmap* Mmap::clone(PMT* newPmt, SegmentTable* newSegTable) const {
-    PageRefCount::init();
     auto* child = new Mmap(newPmt, newSegTable);
     if (!child) return nullptr;
 
@@ -544,6 +551,54 @@ int Mmap::fillFromFile(uint64_t vaStart, uint64_t pages,
         remaining -= (uint64_t)n;
     }
     return 0;
+}
+
+bool Mmap::canShareFile(uint32_t flags, int fd, uint64_t offset) const {
+    if ((flags & MMAP_MAP_ANONYMOUS) || (flags & MMAP_MAP_SHARED)) return false;
+    if (offset % PAGE_SIZE != 0) return false;
+
+    File* file = PCB::runningProcess()->getFile(fd);
+    if (!file || !file->inode()) return false;
+    return file->inode()->cacheable();
+}
+
+bool Mmap::mapFileShared(uint64_t vaStart, uint64_t pages, uint32_t prot,
+                         int fd, uint64_t offset) const {
+    File* file = PCB::runningProcess()->getFile(fd);
+    if (!file) return false;
+    VfsInode* inode = file->inode();
+
+    uint64_t fileSize = inode->size();
+    uint64_t pteFlags = protToPte(prot);
+    uint64_t sharedFlags = pteFlags;
+    if (pteFlags & PMT::PAGE_W)
+        sharedFlags = (pteFlags & ~PMT::PAGE_W) | PMT::PAGE_COW;
+
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t va = vaStart + i * PAGE_SIZE;
+        uint64_t fileOff = offset + i * PAGE_SIZE;
+
+        if (fileOff >= fileSize) {
+            if (!mapPages(va, 1, pteFlags)) {
+                unmapPhysical(vaStart, va);
+                return false;
+            }
+            continue;
+        }
+
+        uint64_t pa = PageCache::acquire(inode, fileOff / PAGE_SIZE);
+        if (!pa) {
+            unmapPhysical(vaStart, va);
+            return false;
+        }
+        if (!m_pmt->mapPage(va, pa, sharedFlags)) {
+            if (PageRefCount::decRef(pa))
+                MemoryAllocator::kfreePage((void*)MemoryLayout::p2v(pa));
+            unmapPhysical(vaStart, va);
+            return false;
+        }
+    }
+    return true;
 }
 
 bool Mmap::checkOperation(uint64_t va_start, uint64_t va_end, uint32_t op) const {

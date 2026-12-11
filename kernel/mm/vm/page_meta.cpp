@@ -4,7 +4,6 @@
 KMemCache<PageMeta>* PageMeta::s_cache = nullptr;
 PageMeta* PageRefCount::s_buckets[BUCKET_COUNT];
 Lock PageRefCount::s_lock;
-bool PageRefCount::s_initialized = false;
 
 uint32_t PageRefCount::hash(uint64_t pa) {
     uint64_t key = pa >> MemoryLayout::PAGE_SHIFT;
@@ -39,13 +38,6 @@ void PageRefCount::erase(uint64_t pa) {
         prev = cur;
         cur  = cur->next;
     }
-}
-
-void PageRefCount::init() {
-    if (s_initialized) return;
-    for (uint32_t i = 0; i < BUCKET_COUNT; i++)
-        s_buckets[i] = nullptr;
-    s_initialized = true;
 }
 
 void PageRefCount::incRef(uint64_t pa) {

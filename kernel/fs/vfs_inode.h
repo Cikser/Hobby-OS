@@ -56,6 +56,7 @@ public:
     virtual bool canRead() { return true; }
     virtual bool canWrite() { return true; }
     virtual int chmod(uint32_t mode) { return -1; }
+    virtual bool cacheable() { return false; }
 };
 
 class VfsMount {

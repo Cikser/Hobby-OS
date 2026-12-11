@@ -26,8 +26,6 @@ private:
 
 class PageRefCount {
 public:
-    static void init();
-
     static void incRef(uint64_t pa);
     static bool decRef(uint64_t pa);
     static uint32_t getRef(uint64_t pa);
@@ -38,7 +36,6 @@ private:
 
     static PageMeta* s_buckets[BUCKET_COUNT];
     static Lock s_lock;
-    static bool s_initialized;
 
     static uint32_t hash(uint64_t pa);
     static PageMeta* find(uint64_t pa);

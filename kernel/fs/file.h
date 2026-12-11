@@ -23,6 +23,7 @@ public:
     int64_t seek(int64_t offset, uint32_t whence);
     uint64_t tell() const;
     uint32_t flags() const { return m_flags; }
+    VfsInode* inode() const { return m_inode; }
     void close();
     int fstat(InodeStat* st) const;
     int ioctl(uint64_t req, void* argp);

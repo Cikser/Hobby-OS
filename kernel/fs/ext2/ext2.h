@@ -34,6 +34,7 @@ public:
     int readlink(char* buf, uint64_t bufsize) override;
     VfsMount* mount() const override;
     int chmod(uint32_t mode) override;
+    bool cacheable() override;
 
 private:
     friend class Ext2Mount;

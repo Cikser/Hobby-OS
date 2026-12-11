@@ -81,7 +81,6 @@ void VM::destroyPMT(const PMT* pmt) {
 }
 
 bool VM::copyPMT(PMT* dst, PMT* src, const Mmap* skipMmap) {
-    PageRefCount::init();
     for (int i = 0; i < USER_THRESHOLD; i++) {
         if (!PMT::pteValid(src->m_entries[i])) continue;
 

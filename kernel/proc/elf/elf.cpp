@@ -6,6 +6,8 @@
 #include "../../fs/vfs.h"
 #include "../../mm/mem.h"
 #include "../../hw/riscv.h"
+#include "../../mm/vm/page_cache.h"
+#include "../../mm/vm/page_meta.h"
 
 bool ElfLoader::validateHeader(const Elf64Header& hdr) {
     if (hdr.e_ident[0] != ELF_MAG0 || hdr.e_ident[1] != ELF_MAG1 ||
@@ -36,6 +38,60 @@ uint32_t ElfLoader::flagsToProt(uint32_t flags) {
     if (flags & PF_W) prot |= MMAP_PROT_WRITE;
     if (flags & PF_X) prot |= MMAP_PROT_EXEC;
     return prot;
+}
+
+bool ElfLoader::canShareSegment(VfsInode* inode, const Elf64ProgramHeader& ph) {
+    if (!inode || !inode->cacheable()) return false;
+    constexpr uint64_t mask = MemoryLayout::PAGE_SIZE - 1;
+    if ((ph.p_vaddr & mask) != (ph.p_offset & mask)) return false;
+    return ph.p_offset + ph.p_filesz <= inode->size();
+}
+
+bool ElfLoader::mapSegmentShared(VfsInode* inode, PMT* pmt, const Elf64ProgramHeader& ph,
+                                 uint64_t vaddrAligned, uint64_t offsetInPage, uint64_t pages) {
+    constexpr uint64_t PAGE_SIZE = MemoryLayout::PAGE_SIZE;
+    uint64_t flags = flagsToPte(ph.p_flags);
+    uint64_t sharedFlags = flags;
+    if (flags & PMT::PAGE_W)
+        sharedFlags = (flags & ~PMT::PAGE_W) | PMT::PAGE_COW;
+
+    uint64_t fileBase = ph.p_offset - offsetInPage;
+    uint64_t fileEnd = ph.p_offset + ph.p_filesz;
+
+    for (uint64_t k = 0; k < pages; k++) {
+        uint64_t va = vaddrAligned + k * PAGE_SIZE;
+        uint64_t pageStart = fileBase + k * PAGE_SIZE;
+        uint64_t pa = 0;
+        uint64_t mapFlags = flags;
+
+        if (pageStart + PAGE_SIZE <= fileEnd) {
+            pa = PageCache::acquire(inode, pageStart / PAGE_SIZE);
+            mapFlags = sharedFlags;
+        }
+        else {
+            void* page = MemoryAllocator::kallocUserPage();
+            if (page) {
+                memset(page, 0, PAGE_SIZE);
+                if (pageStart < fileEnd) {
+                    uint64_t from = pageStart > ph.p_offset ? pageStart : ph.p_offset;
+                    inode->read(from, (uint8_t*)page + (from - pageStart), fileEnd - from);
+                }
+                pa = MemoryLayout::v2p((uint64_t)page);
+            }
+        }
+
+        if (pa && pmt->mapPage(va, pa, mapFlags)) continue;
+
+        if (pa && PageRefCount::decRef(pa))
+            MemoryAllocator::kfreePage((void*)MemoryLayout::p2v(pa));
+        for (uint64_t j = 0; j < k; j++) {
+            uint64_t done = pmt->unmapPage(vaddrAligned + j * PAGE_SIZE);
+            if (done && PageRefCount::decRef(done))
+                MemoryAllocator::kfreePage((void*)MemoryLayout::p2v(done));
+        }
+        return false;
+    }
+    return true;
 }
 
 ElfLoadInfo* ElfLoader::load(const char* path, PMT* pmt, SegmentTable* segTable, Mmap* mmap) {
@@ -122,19 +178,29 @@ ElfLoadInfo* ElfLoader::loadImage(const char* path, PMT* pmt, SegmentTable* segT
         uint64_t pages = (offset_in_page + programHeader.p_memsz +
             MemoryLayout::PAGE_SIZE - 1) / MemoryLayout::PAGE_SIZE;
 
-        auto mem = MemoryAllocator::kallocUserPagesExact(pages);
-        if (!mem) {
-            file->close();
-            MemoryAllocator::kfree(outInfo);
-            return nullptr;
-        }
-        memset(mem, 0, pages * MemoryLayout::PAGE_SIZE);
-        file->seek(programHeader.p_offset, File::SEEK_SET);
-        file->read((uint8_t*)mem + offset_in_page, programHeader.p_filesz);
-
-        uint64_t pa = MemoryLayout::v2p((uint64_t)mem);
         uint64_t flags = flagsToPte(programHeader.p_flags);
-        pmt->mapPages(vaddr_aligned, pa, pages, flags);
+        if (canShareSegment(file->inode(), programHeader)) {
+            if (!mapSegmentShared(file->inode(), pmt, programHeader, vaddr_aligned,
+                                  offset_in_page, pages)) {
+                file->close();
+                MemoryAllocator::kfree(outInfo);
+                return nullptr;
+            }
+        }
+        else {
+            auto mem = MemoryAllocator::kallocUserPagesExact(pages);
+            if (!mem) {
+                file->close();
+                MemoryAllocator::kfree(outInfo);
+                return nullptr;
+            }
+            memset(mem, 0, pages * MemoryLayout::PAGE_SIZE);
+            file->seek(programHeader.p_offset, File::SEEK_SET);
+            file->read((uint8_t*)mem + offset_in_page, programHeader.p_filesz);
+
+            uint64_t pa = MemoryLayout::v2p((uint64_t)mem);
+            pmt->mapPages(vaddr_aligned, pa, pages, flags);
+        }
 
         uint64_t segEnd = vaddr_aligned + pages * MemoryLayout::PAGE_SIZE;
         if (segEnd > outInfo->end) outInfo->end = segEnd;

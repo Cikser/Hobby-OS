@@ -3,6 +3,7 @@
 #include "../../io/disk/disk.h"
 #include "../../mm/mem.h"
 #include "../../mm/kalloc/buddy.h"
+#include "../../mm/vm/page_cache.h"
 
 KMemCache<Ext2Inode> *Ext2Inode::s_cache = nullptr;
 
@@ -212,6 +213,7 @@ void Ext2Mount::freeInode(uint32_t num) {
     writeBlock(desc.bg_inode_bitmap, bitmap.buf);
     desc.bg_free_inodes_count++;
     writeGroupDesc(group, desc);
+    PageCache::invalidate(this, num);
     m_sb.s_free_inodes_count++;
     Disk::write(2, &m_sb);
     Disk::write(3, (uint8_t*)&m_sb + Disk::SECTOR_SIZE);
@@ -673,6 +675,10 @@ uint32_t Ext2Inode::blockMapAlloc(uint32_t logical) {
 
 VfsMount* Ext2Inode::mount() const { return m_mount; }
 
+bool Ext2Inode::cacheable() {
+    return (m_raw.i_mode & 0xF000) == EXT2_S_IFREG;
+}
+
 int Ext2Inode::chmod(uint32_t mode) {
     m_mount->m_inodeMutex.wait();
     m_raw.i_mode = (m_raw.i_mode & 0xF000) | (mode & 07777);
@@ -834,6 +840,7 @@ int Ext2Inode::write(uint64_t offset, const void* buf, uint64_t len) {
         m_mount->writeRawInode(m_num, m_raw);
     }
     m_mount->m_inodeMutex.signal();
+    PageCache::invalidate(m_mount, m_num);
     return (int)len;
 }
 
@@ -899,6 +906,7 @@ int Ext2Inode::truncate(uint64_t size) {
 
     m_mount->writeRawInode(m_num, m_raw);
     m_mount->m_inodeMutex.signal();
+    PageCache::invalidate(m_mount, m_num);
 
     return 0;
 }

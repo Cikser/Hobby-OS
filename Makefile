@@ -73,6 +73,9 @@ $(DISK_IMG):  user/test.elf user/shell.elf user/tcc.elf user/nano.elf $(TCC_ROOT
 	@cp user/tcc.elf $(BUILD_DIR)/kfs_root/bin/tcc
 	@cp user/nano.elf $(BUILD_DIR)/kfs_root/bin/nano
 	@mkdir -p $(BUILD_DIR)/kfs_root/tmp
+	@mkdir -p $(BUILD_DIR)/kfs_root/lib
+	@libc/bin/riscv64-linux-musl-strip -o $(BUILD_DIR)/kfs_root/lib/libc.so libc/riscv64-linux-musl/lib/libc.so
+	@ln -s libc.so $(BUILD_DIR)/kfs_root/lib/ld-musl-riscv64.so.1
 	@mkdir -p $(BUILD_DIR)/kfs_root/usr
 	@cp -r $(TCC_ROOT)/include $(TCC_ROOT)/lib $(TCC_ROOT)/share $(BUILD_DIR)/kfs_root/usr/
 	@# Pravljenje busybox i applet symlink-ova ka /bin/sh

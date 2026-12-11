@@ -187,6 +187,7 @@ uint64_t Process::setupInitialStack(const char* path, const ElfLoadInfo& elfInfo
     push8(0); push8(12);
     push8(0); push8(11);
     push8(elfInfo.entry); push8(9);
+    push8(elfInfo.interpBase); push8(7);
     push8(at_random_addr); push8(25);
     push8(0); push8(16);
     push8(4096); push8(6);
@@ -218,7 +219,7 @@ Process* Process::createInit(const char* path) {
     PMT* pmt = VM::createPMT();
     auto proc = new Process(pmt, -1, nullptr);
 
-    ElfLoadInfo* info = ElfLoader::load(path, pmt, proc->m_segTable);
+    ElfLoadInfo* info = ElfLoader::load(path, pmt, proc->m_segTable, proc->m_mmap);
     if (!info || !info->entry)
         Console::panic("Process::createInit(): failed to load ELF");
 
@@ -240,11 +241,11 @@ Process* Process::createInit(const char* path) {
     uint64_t initialSp = proc->setupInitialStack(path, *info, randomBytes, default_argv, default_envp);
     proc->setExecInfo(path, default_argv);
 
-    proc->m_entry = info->entry;
-    proc->m_trapFrame->sepc = info->entry;
+    proc->m_trapFrame->sepc = info->startPc;
     proc->m_trapFrame->sp = initialSp;
-    proc->m_entry = info->entry;
-    proc->m_segTable->setHeap(SegmentDesc::SEG_R | SegmentDesc::SEG_W, HEAP_START, HEAP_START);
+    proc->m_entry = info->startPc;
+    uint64_t heapStart = info->end > HEAP_START ? info->end : HEAP_START;
+    proc->m_segTable->setHeap(SegmentDesc::SEG_R | SegmentDesc::SEG_W, heapStart, heapStart);
     s_init = proc;
     MemoryAllocator::kfree(info);
     return proc;
@@ -325,8 +326,9 @@ int Process::exec(const char* elfPath, char* argv[], char* envp[]) {
 
     VM::clearUserPages(m_pmt);
     m_segTable->clear();
+    if (m_mmap) m_mmap->clear();
 
-    ElfLoadInfo* info = ElfLoader::load(elfPath, m_pmt, m_segTable);
+    ElfLoadInfo* info = ElfLoader::load(elfPath, m_pmt, m_segTable, m_mmap);
     if (!info) {
         MemoryAllocator::kfreePages(newUstack, USER_STACK_SIZE / MemoryLayout::PAGE_SIZE);
         m_spaceLock.release();
@@ -356,14 +358,15 @@ int Process::exec(const char* elfPath, char* argv[], char* envp[]) {
     uint64_t oldKstack = m_trapFrame->kstack;
     memset(m_trapFrame, 0, sizeof(TrapFrame));
     m_trapFrame->kstack = oldKstack;
-    m_trapFrame->sepc = info->entry;
+    m_trapFrame->sepc = info->startPc;
     m_trapFrame->sp = initialSp;
     PCB::running()->resetFp();
 
-    m_entry = info->entry;
+    m_entry = info->startPc;
+    uint64_t heapStart = info->end > HEAP_START ? info->end : HEAP_START;
     MemoryAllocator::kfree(info);
 
-    m_segTable->setHeap(SegmentDesc::SEG_R | SegmentDesc::SEG_W, HEAP_START,HEAP_START);
+    m_segTable->setHeap(SegmentDesc::SEG_R | SegmentDesc::SEG_W, heapStart, heapStart);
     m_segTable->setStack(SegmentDesc::SEG_R | SegmentDesc::SEG_W,
         USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_TOP);
 

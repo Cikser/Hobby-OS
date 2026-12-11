@@ -338,6 +338,43 @@ int Mmap::protect(uint64_t addr, uint64_t length, uint32_t prot) {
     return 0;
 }
 
+uint64_t Mmap::reserve(uint64_t length) {
+    if (length == 0) return MMAP_FAILED;
+    uint64_t pages = MemoryLayout::pageRoundUp(length) / PAGE_SIZE;
+    return allocVA(0, pages, false);
+}
+
+bool Mmap::adopt(uint64_t vaStart, uint64_t vaEnd, uint32_t prot) {
+    auto r = new MmapRegion();
+    if (!r) return false;
+    r->vaStart = vaStart;
+    r->vaEnd = vaEnd;
+    r->prot = prot;
+    r->flags = MMAP_MAP_PRIVATE | MMAP_MAP_ANONYMOUS;
+    r->fd = -1;
+    r->fileOffset = 0;
+    r->shared = false;
+    r->sharedRef = nullptr;
+    r->next = nullptr;
+    insertRegion(r);
+    return true;
+}
+
+void Mmap::clear() {
+    MmapRegion* r = m_head;
+    while (r) {
+        MmapRegion* next = r->next;
+        if (r->shared && r->sharedRef) {
+            r->sharedRef->refCount--;
+            if (r->sharedRef->refCount == 0) delete r->sharedRef;
+        }
+        delete r;
+        r = next;
+    }
+    m_head = nullptr;
+    m_nextHint = MMAP_TOP;
+}
+
 Mmap* Mmap::clone(PMT* newPmt, SegmentTable* newSegTable) const {
     auto* child = new Mmap(newPmt, newSegTable);
     if (!child) return nullptr;

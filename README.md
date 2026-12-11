@@ -8,6 +8,7 @@ This is a personal systems-programming project, not a university assignment.
 
 - Boots on QEMU (`virt` machine) with a VirtIO block device and UART console
 - Runs **musl libc** binaries and a full **BusyBox `ash`** shell with interactive line editing (cursor movement, history, tab completion)
+- Runs **dynamically linked** programs and shared libraries (including `dlopen`) through musl's dynamic linker
 - Compiles and links C programs **inside the guest** with **TinyCC** (`tcc`) against musl
 - Runs the full-screen **GNU nano** editor (ncurses) and BusyBox `top`, which use the terminal's alternate screen and restore it on exit
 - Implements a growing subset of the **Linux syscall ABI**
@@ -25,6 +26,7 @@ This is a personal systems-programming project, not a university assignment.
 
 ### Process & Thread Model
 - ELF64 loader with musl libc compatibility (program headers, AT_* auxv entries, argv/envp setup)
+- Dynamic linking: the loader accepts `ET_EXEC` and PIE (`ET_DYN`) executables, honours `PT_INTERP` by mapping the interpreter (musl's `ld.so`, `/lib/ld-musl-riscv64.so.1`) and passing `AT_BASE`; the interpreter resolves `DT_NEEDED` libraries and `dlopen` in userspace
 - POSIX process model: `fork`, `execve`, `wait4`/`waitpid`, process groups, sessions (`setpgid`, `setsid`)
 - `clone()`-based threading (`CLONE_VM`, `CLONE_THREAD`, `CLONE_FILES`, `CLONE_SIGHAND`, TLS via `CLONE_SETTLS`)
 - Futex-based synchronization primitives exposed to userspace (mutexes, semaphores, barriers)
@@ -87,7 +89,7 @@ Cross-builds ncurses 6.5 (static, wide-character) and GNU nano 8.6, and writes `
 ```bash
 make
 ```
-This builds `kernel.elf`, builds the userspace test binaries and BusyBox shell, and assembles an ext2 `disk.img` containing `/bin` (the BusyBox shell and its applet symlinks, `tcc`, `nano` and the `kernel_test` suite), `/usr` (the TinyCC headers and the musl libraries), an empty `/tmp`, and test data files. `user/shell.elf` is only copied once, so after rebuilding BusyBox delete `user/shell.elf` and `disk.img` before running `make` again.
+This builds `kernel.elf`, builds the userspace test binaries and BusyBox shell, and assembles an ext2 `disk.img` containing `/lib` (`libc.so` and the `ld-musl-riscv64.so.1` interpreter link), `/bin` (the BusyBox shell and its applet symlinks, `tcc`, `nano` and the `kernel_test` suite), `/usr` (the TinyCC headers and the musl libraries), an empty `/tmp`, and test data files. `user/shell.elf` is only copied once, so after rebuilding BusyBox delete `user/shell.elf` and `disk.img` before running `make` again.
 
 ### Run in QEMU
 ```bash

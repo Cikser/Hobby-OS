@@ -1,5 +1,6 @@
 #include "elf.h"
 #include "../../mm/vm/segment.h"
+#include "../../mm/vm/mmap.h"
 #include "../pcb.h"
 #include "../../fs/file.h"
 #include "../../fs/vfs.h"
@@ -15,7 +16,7 @@ bool ElfLoader::validateHeader(const Elf64Header& hdr) {
     if (hdr.e_ident[4] != ELF_CLASS_64) return false;
     if (hdr.e_ident[5] != ELF_DATA_2_LSB) return false;
 
-    if (hdr.e_type != ET_EXEC) return false;
+    if (hdr.e_type != ET_EXEC && hdr.e_type != ET_DYN) return false;
     if (hdr.e_machine != EM_RISCV) return false;
 
     return true;
@@ -29,19 +30,80 @@ uint64_t ElfLoader::flagsToPte(uint32_t flags) {
     return pte;
 }
 
-ElfLoadInfo* ElfLoader::load(const char* path, PMT* pmt, SegmentTable* segTable) {
+uint32_t ElfLoader::flagsToProt(uint32_t flags) {
+    uint32_t prot = MMAP_PROT_NONE;
+    if (flags & PF_R) prot |= MMAP_PROT_READ;
+    if (flags & PF_W) prot |= MMAP_PROT_WRITE;
+    if (flags & PF_X) prot |= MMAP_PROT_EXEC;
+    return prot;
+}
+
+ElfLoadInfo* ElfLoader::load(const char* path, PMT* pmt, SegmentTable* segTable, Mmap* mmap) {
+    return loadImage(path, pmt, segTable, mmap, false);
+}
+
+ElfLoadInfo* ElfLoader::loadImage(const char* path, PMT* pmt, SegmentTable* segTable,
+                                  Mmap* mmap, bool isInterp) {
     File* file = VFS::open(path, File::O_RDONLY);
     if (!file) return nullptr;
 
     Elf64Header header;
     file->read(&header, sizeof(header));
-    if (!validateHeader(header)) {
+    if (!validateHeader(header) || (isInterp && header.e_type != ET_DYN)) {
         file->close();
         return nullptr;
     }
     auto* outInfo = (ElfLoadInfo*)MemoryAllocator::kmalloc(sizeof(ElfLoadInfo));
+    memset(outInfo, 0, sizeof(ElfLoadInfo));
 
-    outInfo->entry = header.e_entry;
+    uint64_t lo = ~0ULL;
+    uint64_t hi = 0;
+    for (uint16_t i = 0; i < header.e_phnum; i++) {
+        Elf64ProgramHeader programHeader;
+        file->seek(header.e_phoff + i * sizeof(Elf64ProgramHeader), File::SEEK_SET);
+        file->read(&programHeader, sizeof(programHeader));
+
+        if (programHeader.p_type == PT_INTERP && !isInterp) {
+            if (programHeader.p_filesz == 0 || programHeader.p_filesz >= sizeof(outInfo->interp)) {
+                file->close();
+                MemoryAllocator::kfree(outInfo);
+                return nullptr;
+            }
+            file->seek(programHeader.p_offset, File::SEEK_SET);
+            file->read(outInfo->interp, programHeader.p_filesz);
+            outInfo->interp[programHeader.p_filesz] = 0;
+            continue;
+        }
+
+        if (programHeader.p_type != PT_LOAD || programHeader.p_memsz == 0) continue;
+
+        uint64_t segLo = MemoryLayout::pageRoundDown(programHeader.p_vaddr);
+        uint64_t segHi = MemoryLayout::pageRoundUp(programHeader.p_vaddr + programHeader.p_memsz);
+        if (segLo < lo) lo = segLo;
+        if (segHi > hi) hi = segHi;
+    }
+
+    uint64_t bias = 0;
+    if (header.e_type == ET_DYN) {
+        if (isInterp && mmap && hi > lo) {
+            uint64_t va = mmap->reserve(hi - lo);
+            if (va == MMAP_FAILED) {
+                file->close();
+                MemoryAllocator::kfree(outInfo);
+                return nullptr;
+            }
+            bias = va - lo;
+        }
+        else {
+            bias = ET_DYN_BASE;
+        }
+    }
+
+    outInfo->entry = header.e_entry + bias;
+    outInfo->startPc = outInfo->entry;
+    outInfo->base = bias;
+    outInfo->end = 0;
+    outInfo->interpBase = 0;
     outInfo->phent = header.e_phentsize;
     outInfo->phnum = header.e_phnum;
     outInfo->phdr_va = 0;
@@ -54,8 +116,8 @@ ElfLoadInfo* ElfLoader::load(const char* path, PMT* pmt, SegmentTable* segTable)
         if (programHeader.p_type != PT_LOAD) continue;
         if (programHeader.p_memsz == 0) continue;
 
-        uint64_t vaddr_aligned = MemoryLayout::pageRoundDown(programHeader.p_vaddr);
-        uint64_t offset_in_page = programHeader.p_vaddr - vaddr_aligned;
+        uint64_t vaddr_aligned = MemoryLayout::pageRoundDown(programHeader.p_vaddr + bias);
+        uint64_t offset_in_page = programHeader.p_vaddr + bias - vaddr_aligned;
 
         uint64_t pages = (offset_in_page + programHeader.p_memsz +
             MemoryLayout::PAGE_SIZE - 1) / MemoryLayout::PAGE_SIZE;
@@ -74,8 +136,16 @@ ElfLoadInfo* ElfLoader::load(const char* path, PMT* pmt, SegmentTable* segTable)
         uint64_t flags = flagsToPte(programHeader.p_flags);
         pmt->mapPages(vaddr_aligned, pa, pages, flags);
 
+        uint64_t segEnd = vaddr_aligned + pages * MemoryLayout::PAGE_SIZE;
+        if (segEnd > outInfo->end) outInfo->end = segEnd;
+
         if (programHeader.p_offset == 0) {
-            outInfo->phdr_va = programHeader.p_vaddr + header.e_phoff;
+            outInfo->phdr_va = programHeader.p_vaddr + bias + header.e_phoff;
+        }
+
+        if (isInterp && mmap) {
+            mmap->adopt(vaddr_aligned, segEnd, flagsToProt(programHeader.p_flags));
+            continue;
         }
 
         if (!segTable) continue;
@@ -106,7 +176,20 @@ ElfLoadInfo* ElfLoader::load(const char* path, PMT* pmt, SegmentTable* segTable)
     file->close();
     RiscV::fenceI();
     if (outInfo->phdr_va == 0) {
-        outInfo->phdr_va = MemoryLayout::pageRoundDown(header.e_entry) + header.e_phoff;
+        outInfo->phdr_va = MemoryLayout::pageRoundDown(outInfo->entry) + header.e_phoff;
+    }
+
+    if (outInfo->interp[0]) {
+        ElfLoadInfo* interpInfo = mmap
+            ? loadImage(outInfo->interp, pmt, nullptr, mmap, true)
+            : nullptr;
+        if (!interpInfo) {
+            MemoryAllocator::kfree(outInfo);
+            return nullptr;
+        }
+        outInfo->interpBase = interpInfo->base;
+        outInfo->startPc = interpInfo->entry;
+        MemoryAllocator::kfree(interpInfo);
     }
     return outInfo;
 }

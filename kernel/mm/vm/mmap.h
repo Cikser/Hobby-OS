@@ -69,6 +69,10 @@ public:
                    uint32_t flags, uint64_t newAddr);
     int protect(uint64_t addr, uint64_t length, uint32_t prot);
 
+    uint64_t reserve(uint64_t length);
+    bool adopt(uint64_t vaStart, uint64_t vaEnd, uint32_t prot);
+    void clear();
+
     Mmap* clone(PMT* newPmt, SegmentTable* newSegTable) const;
     MmapRegion* find(uint64_t va) const;
 

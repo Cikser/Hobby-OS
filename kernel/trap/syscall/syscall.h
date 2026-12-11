@@ -64,6 +64,7 @@ enum Syscall {
     SYS_SYSINFO = 179,
     SYS_BRK = 214,
     SYS_MUNMAP = 215,
+    SYS_MREMAP = 216,
     SYS_CLONE = 220,
     SYS_EXECVE = 221,
     SYS_MMAP = 222,
@@ -96,6 +97,7 @@ private:
     static uint64_t sys_mmap(TrapFrame* tf);
     static uint64_t sys_munmap(TrapFrame* tf);
     static uint64_t sys_mprotect(TrapFrame* tf);
+    static uint64_t sys_mremap(TrapFrame* tf);
     static uint64_t sys_getcwd(TrapFrame* tf);
     static uint64_t sys_chdir(TrapFrame* tf);
     static uint64_t sys_mkdirat(TrapFrame* tf);

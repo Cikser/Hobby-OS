@@ -68,6 +68,8 @@ public:
     uint64_t mmap(uint64_t addr, uint64_t length, uint32_t prot, uint32_t flags,
         int fd, uint64_t offset) const;
     int mprotect(uint64_t addr, uint64_t length, uint32_t prot) const;
+    uint64_t mremap(uint64_t oldAddr, uint64_t oldLength, uint64_t newLength,
+                    uint32_t flags, uint64_t newAddr) const;
     int munmap(uint64_t addr, uint64_t length) const;
     int chdir(const char* path);
     int mkdir(const char* path, uint32_t mode) const;

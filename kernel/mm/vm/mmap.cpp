@@ -103,23 +103,24 @@ int Mmap::unmap(uint64_t addr, uint64_t length) {
         }
 
         uint64_t overlapStart = (r->vaStart > addr) ? r->vaStart : addr;
-
-        if (r->shared && r->sharedRef) {
-            r->sharedRef->refCount--;
-            if (r->sharedRef->refCount == 0) {
-                unmapPhysical(r->vaStart, r->vaEnd);
-                delete r->sharedRef;
-            } else {
-                unmapPhysicalShared(r->vaStart, r->vaEnd);
-            }
-        } else {
-            unmapPhysical(r->vaStart, r->vaEnd);
-        }
+        uint64_t overlapEnd = (r->vaEnd < end) ? r->vaEnd : end;
 
         bool trimLeft = (r->vaStart < addr);
         bool trimRight = (r->vaEnd > end);
 
         if (!trimLeft && !trimRight) {
+            if (r->shared && r->sharedRef) {
+                r->sharedRef->refCount--;
+                if (r->sharedRef->refCount == 0) {
+                    unmapPhysical(r->vaStart, r->vaEnd);
+                    delete r->sharedRef;
+                } else {
+                    unmapPhysicalShared(r->vaStart, r->vaEnd);
+                }
+            } else {
+                unmapPhysical(r->vaStart, r->vaEnd);
+            }
+
             MmapRegion* del = r;
             r = r->next;
             if (prev) prev->next = r;
@@ -127,6 +128,11 @@ int Mmap::unmap(uint64_t addr, uint64_t length) {
             delete del;
             continue;
         }
+        if (r->shared && r->sharedRef && r->sharedRef->refCount > 1)
+            unmapPhysicalShared(overlapStart, overlapEnd);
+        else
+            unmapPhysical(overlapStart, overlapEnd);
+
         if (trimLeft && trimRight) {
             uint64_t origEnd = r->vaEnd;
             r->vaEnd = addr;
@@ -139,6 +145,8 @@ int Mmap::unmap(uint64_t addr, uint64_t length) {
             right->fd = r->fd;
             right->fileOffset = r->fileOffset + (end - r->vaStart);
             right->shared = r->shared;
+            right->sharedRef = r->sharedRef;
+            if (right->sharedRef) right->sharedRef->refCount++;
             right->next = r->next;
             r->next = right;
 
@@ -161,6 +169,132 @@ int Mmap::unmap(uint64_t addr, uint64_t length) {
     }
 
     return 0;
+}
+
+static constexpr int MMAP_ENOMEM = 12;
+static constexpr int MMAP_EFAULT = 14;
+static constexpr int MMAP_EINVAL = 22;
+
+void Mmap::unlinkRegion(MmapRegion* r) {
+    MmapRegion* prev = nullptr;
+    MmapRegion* cur = m_head;
+    while (cur && cur != r) {
+        prev = cur;
+        cur = cur->next;
+    }
+    if (!cur) return;
+    if (prev) prev->next = r->next;
+    else m_head = r->next;
+    r->next = nullptr;
+}
+
+void Mmap::appendExtension(MmapRegion* r, uint64_t from, uint64_t to) {
+    if (!r->sharedRef) {
+        r->vaEnd = to;
+        return;
+    }
+
+    auto* ext = new MmapRegion();
+    ext->vaStart = from;
+    ext->vaEnd = to;
+    ext->prot = r->prot;
+    ext->flags = r->flags;
+    ext->fd = r->fd;
+    ext->fileOffset = r->fileOffset + (from - r->vaStart);
+    ext->shared = true;
+    ext->next = nullptr;
+    ext->sharedRef = new MmapSharedRef();
+    ext->sharedRef->refCount = 1;
+    insertRegion(ext);
+}
+
+uint64_t Mmap::remap(uint64_t oldAddr, uint64_t oldLength, uint64_t newLength,
+                     uint32_t flags, uint64_t newAddr)
+{
+    bool fixed = (flags & MMAP_MREMAP_FIXED) != 0;
+
+    if (flags & ~(MMAP_MREMAP_MAYMOVE | MMAP_MREMAP_FIXED)) return (uint64_t)-MMAP_EINVAL;
+    if (fixed && !(flags & MMAP_MREMAP_MAYMOVE)) return (uint64_t)-MMAP_EINVAL;
+    if (oldAddr % PAGE_SIZE != 0) return (uint64_t)-MMAP_EINVAL;
+    if (oldLength == 0 || newLength == 0) return (uint64_t)-MMAP_EINVAL;
+    if (oldLength > MMAP_TOP || newLength > MMAP_TOP) return (uint64_t)-MMAP_ENOMEM;
+
+    uint64_t oldLen = MemoryLayout::pageRoundUp(oldLength);
+    uint64_t newLen = MemoryLayout::pageRoundUp(newLength);
+    uint64_t oldEnd = oldAddr + oldLen;
+    if (oldEnd < oldAddr) return (uint64_t)-MMAP_EINVAL;
+
+    if (fixed) {
+        if (newAddr % PAGE_SIZE != 0) return (uint64_t)-MMAP_EINVAL;
+        if (newAddr < MMAP_BASE || newAddr + newLen > MMAP_TOP) return (uint64_t)-MMAP_EINVAL;
+        if (newAddr < oldEnd && oldAddr < newAddr + newLen) return (uint64_t)-MMAP_EINVAL;
+    }
+
+    MmapRegion* r = find(oldAddr);
+    if (!r || r->vaEnd < oldEnd) return (uint64_t)-MMAP_EFAULT;
+
+    if (!fixed) {
+        if (newLen == oldLen) return oldAddr;
+        if (newLen < oldLen) {
+            unmap(oldAddr + newLen, oldLen - newLen);
+            return oldAddr;
+        }
+
+        uint64_t grow = newLen - oldLen;
+        if (oldEnd == r->vaEnd && oldAddr + newLen <= MMAP_TOP && isFree(oldEnd, grow)) {
+            if (!mapPages(oldEnd, grow / PAGE_SIZE, protToPte(r->prot)))
+                return (uint64_t)-MMAP_ENOMEM;
+            appendExtension(r, oldEnd, oldAddr + newLen);
+            return oldAddr;
+        }
+
+        if (!(flags & MMAP_MREMAP_MAYMOVE)) return (uint64_t)-MMAP_ENOMEM;
+    }
+
+    uint64_t target = newAddr;
+    if (fixed) {
+        unmap(target, newLen);
+    }
+    else {
+        target = allocVA(0, newLen / PAGE_SIZE, false);
+        if (target == MMAP_FAILED) return (uint64_t)-MMAP_ENOMEM;
+    }
+
+    uint64_t pteFlags = protToPte(r->prot);
+    uint64_t moveLen = oldLen < newLen ? oldLen : newLen;
+    uint64_t extra = newLen > oldLen ? newLen - oldLen : 0;
+
+    if (extra && !mapPages(target + oldLen, extra / PAGE_SIZE, pteFlags))
+        return (uint64_t)-MMAP_ENOMEM;
+
+    uint64_t pages = moveLen / PAGE_SIZE;
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t pa = m_pmt->unmapPage(oldAddr + i * PAGE_SIZE);
+        if (!pa) continue;
+        if (m_pmt->mapPage(target + i * PAGE_SIZE, pa, pteFlags)) continue;
+
+        m_pmt->mapPage(oldAddr + i * PAGE_SIZE, pa, pteFlags);
+        for (uint64_t j = 0; j < i; j++) {
+            uint64_t moved = m_pmt->unmapPage(target + j * PAGE_SIZE);
+            if (moved) m_pmt->mapPage(oldAddr + j * PAGE_SIZE, moved, pteFlags);
+        }
+        if (extra) unmapPhysical(target + oldLen, target + newLen);
+        return (uint64_t)-MMAP_ENOMEM;
+    }
+
+    splitAt(oldAddr);
+    splitAt(oldAddr + moveLen);
+
+    MmapRegion* moved = find(oldAddr);
+    unlinkRegion(moved);
+    moved->vaStart = target;
+    moved->vaEnd = target + moveLen;
+    insertRegion(moved);
+
+    if (extra) appendExtension(moved, target + moveLen, target + newLen);
+    if (moveLen < oldLen) unmap(oldAddr + moveLen, oldLen - moveLen);
+
+    return target;
 }
 
 void Mmap::splitAt(uint64_t va) {

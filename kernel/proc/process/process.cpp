@@ -623,6 +623,16 @@ int Process::mprotect(uint64_t addr, uint64_t length, uint32_t prot) const {
     return ret;
 }
 
+uint64_t Process::mremap(uint64_t oldAddr, uint64_t oldLength, uint64_t newLength,
+                         uint32_t flags, uint64_t newAddr) const {
+    if (!m_mmap) return (uint64_t)-12;
+    m_spaceLock.acquire();
+    uint64_t ret = m_mmap->remap(oldAddr, oldLength, newLength, flags, newAddr);
+    m_spaceLock.release();
+    RiscV::flushTLB();
+    return ret;
+}
+
 char* Process::resolveRelative(const char* path) const {
     return path_normalize(m_cwdPath ? m_cwdPath : "/", path);
 }

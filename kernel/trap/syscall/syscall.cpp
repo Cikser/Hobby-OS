@@ -33,6 +33,7 @@ void SyscallHandler::handle(TrapFrame* tf) {
     case SYS_MMAP: tf->a0 = sys_mmap(tf); break;
     case SYS_MUNMAP: tf->a0 = sys_munmap(tf); break;
     case SYS_MPROTECT: tf->a0 = sys_mprotect(tf); break;
+    case SYS_MREMAP: tf->a0 = sys_mremap(tf); break;
     case SYS_GETCWD: tf->a0 = sys_getcwd(tf); break;
     case SYS_CHDIR: tf->a0 = sys_chdir(tf); break;
     case SYS_MKDIRAT: tf->a0 = sys_mkdirat(tf); break;
@@ -400,6 +401,15 @@ uint64_t SyscallHandler::sys_mprotect(TrapFrame* tf) {
     uint64_t length = tf->a1;
     auto prot = (uint32_t)tf->a2;
     return (uint64_t)PCB::runningProcess()->mprotect(addr, length, prot);
+}
+
+uint64_t SyscallHandler::sys_mremap(TrapFrame* tf) {
+    uint64_t oldAddr = tf->a0;
+    uint64_t oldLength = tf->a1;
+    uint64_t newLength = tf->a2;
+    auto flags = (uint32_t)tf->a3;
+    uint64_t newAddr = tf->a4;
+    return PCB::runningProcess()->mremap(oldAddr, oldLength, newLength, flags, newAddr);
 }
 
 uint64_t SyscallHandler::sys_getcwd(TrapFrame* tf) {

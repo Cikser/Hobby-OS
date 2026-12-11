@@ -15,6 +15,9 @@ static constexpr uint32_t MMAP_MAP_PRIVATE = 0x02;
 static constexpr uint32_t MMAP_MAP_FIXED = 0x10;
 static constexpr uint32_t MMAP_MAP_ANONYMOUS = 0x20;
 
+static constexpr uint32_t MMAP_MREMAP_MAYMOVE = 0x1;
+static constexpr uint32_t MMAP_MREMAP_FIXED = 0x2;
+
 static constexpr uint64_t MMAP_FAILED = ~0ULL;
 
 static constexpr uint64_t MMAP_TOP = 0x0000003F00000000ULL;
@@ -62,6 +65,8 @@ public:
                  uint32_t flags, int fd, uint64_t offset);
 
     int unmap(uint64_t addr, uint64_t length);
+    uint64_t remap(uint64_t oldAddr, uint64_t oldLength, uint64_t newLength,
+                   uint32_t flags, uint64_t newAddr);
     int protect(uint64_t addr, uint64_t length, uint32_t prot);
 
     Mmap* clone(PMT* newPmt, SegmentTable* newSegTable) const;
@@ -89,6 +94,8 @@ private:
                      int fd, uint64_t offset, uint64_t fileLen) const;
     void unmapPhysicalShared(uint64_t vaStart, uint64_t vaEnd) const;
     void splitAt(uint64_t va);
+    void unlinkRegion(MmapRegion* r);
+    void appendExtension(MmapRegion* r, uint64_t from, uint64_t to);
 
     PMT* m_pmt;
     SegmentTable* m_segTable;

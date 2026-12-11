@@ -78,7 +78,7 @@ Builds BusyBox against the toolchain installed above, linked dynamically against
 ```bash
 ./scripts/install_tcc.sh
 ```
-Builds [TinyCC](https://bellard.org/tcc/) for the guest (pinned commit, override with `TCC_REF`) into `tcc/`. The compiler itself is dynamically linked against the shared musl `libc.so`, but it still produces static executables against musl's `libc.a` by default. The `tcc/usr/{include,lib,share}` tree is packed into `user/usr.tar`, which is unpacked into `/usr` on the disk image (with the compiler itself at `/bin/tcc`) so programs can be compiled and linked inside the guest. The script patches TinyCC's riscv64 linker to accept the absolute `HI20`/`LO12` relocations used by musl's non-PIC `libc.a`.
+Builds [TinyCC](https://bellard.org/tcc/) for the guest (pinned commit, override with `TCC_REF`) into `tcc/`. The compiler itself is dynamically linked against the shared musl `libc.so`, and by default so are the programs it produces (interpreter `/lib/ld-musl-riscv64.so.1`, `NEEDED libc.so`); `-static` links against musl's `libc.a` instead. `/usr/lib/libc.so` is a link to `/lib/libc.so`. The `tcc/usr/{include,lib,share}` tree is packed into `user/usr.tar`, which is unpacked into `/usr` on the disk image (with the compiler itself at `/bin/tcc`) so programs can be compiled and linked inside the guest. The script patches TinyCC's riscv64 linker to accept the absolute `HI20`/`LO12` relocations used by musl's non-PIC `libc.a`.
 
 ```bash
 ./scripts/install_nano.sh
@@ -114,7 +114,7 @@ The kernel starts `/bin/sh` (BusyBox `ash`) as PID 1 with `PATH=/bin:/usr/bin`, 
 - **Line editing:** left/right arrows, Home/End, Delete, Ctrl-A/E/B/F/K/U/W, Ctrl-Left/Right, history with the up/down arrows, and tab completion. (When running under `make qemu`, QEMU captures Ctrl-A as its escape key, so press it twice to send one.)
 - **`nano <file>`:** the full editor, including saving, searching and cursor keys. It uses the terminal's alternate screen, so the previous screen comes back when you exit.
 - **`top`:** interactive BusyBox `top`; quit with `q` or Ctrl-C and the previous screen is restored.
-- **`tcc`:** compile and link C programs in the guest, for example `tcc hello.c -o hello && ./hello`. TinyCC links statically against musl by default. `tcc -run` is not supported (the in-memory code lands out of range of the absolute relocations).
+- **`tcc`:** compile and link C programs in the guest, for example `tcc hello.c -o hello && ./hello`. TinyCC links dynamically against musl's `libc.so` by default (`tcc -static hello.c -o hello` for a static binary). `tcc -run` is not supported (the cross build does not produce `runmain.o`).
 
 ## Testing
 

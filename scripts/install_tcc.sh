@@ -138,7 +138,6 @@ cd "$BUILD_DIR/target"
   --config-musl \
   --config-backtrace=no \
   --config-bcheck=no \
-  --tcc-switches=-static \
   --sysincludepaths="{B}/include:/usr/include" \
   --libpaths="{B}:/usr/lib" \
   --crtprefix=/usr/lib \
@@ -173,6 +172,8 @@ echo "==> Copying the musl sysroot (headers without the GCC-only ones, crt files
     --exclude=./stddef.h \
     --exclude=./stdnoreturn.h \
     --exclude=./stdc-predef.h .) | tar --no-same-owner -xf - -C "$ROOT_DIR/include"
+
+ln -s ../../lib/libc.so "$ROOT_DIR/lib/libc.so"
 
 for f in crt1.o crti.o crtn.o libc.a libm.a libdl.a libpthread.a librt.a libutil.a libcrypt.a libresolv.a libxnet.a; do
   cp "$SYSROOT/lib/$f" "$ROOT_DIR/lib/$f"
@@ -216,6 +217,23 @@ if ! echo "$SMOKE_INFO" | grep -q "Type:.*EXEC" || echo "$SMOKE_INFO" | grep -qE
 fi
 echo "==> Smoke test: riscv64-tcc linked a static hello world against the installed tree."
 
+"$BUILD_DIR/host/riscv64-tcc" \
+  -nostdinc -nostdlib \
+  -B"$ROOT_DIR/lib/tcc" \
+  -I"$ROOT_DIR/lib/tcc/include" -I"$ROOT_DIR/include" \
+  -Wl,-dynamic-linker=/lib/ld-musl-riscv64.so.1 \
+  "$ROOT_DIR/lib/crt1.o" "$ROOT_DIR/lib/crti.o" \
+  "$ROOT_DIR/share/examples/hello.c" \
+  "$SYSROOT/lib/libc.so" "$ROOT_DIR/lib/tcc/libtcc1.a" "$ROOT_DIR/lib/crtn.o" \
+  -o "$SMOKE_DIR/hello_dyn"
+
+SMOKE_DYN_INFO="$("${CROSS}readelf" -dlW "$SMOKE_DIR/hello_dyn")"
+if ! echo "$SMOKE_DYN_INFO" | grep -q "Requesting program interpreter: /lib/ld-musl-riscv64.so.1" || ! echo "$SMOKE_DYN_INFO" | grep -q "Shared library: \[libc.so\]"; then
+  echo "Error: the dynamic smoke test program does not use /lib/ld-musl-riscv64.so.1 and libc.so."
+  exit 1
+fi
+echo "==> Smoke test: riscv64-tcc linked a dynamic hello world against musl's libc.so."
+
 echo "==> Packing the guest /usr tree into $USER_USR..."
 tar -cf "$USER_USR" -C "$ROOT_DIR" include lib share
 
@@ -223,6 +241,6 @@ echo "==> Build successful!"
 echo "    disk image tcc:  $USER_ELF"
 echo "    disk image /usr: $USER_USR"
 echo "    tcc binary:      $ROOT_DIR/bin/tcc"
-echo "    support files:   $ROOT_DIR/lib (crt files, libc.a, tcc/libtcc1.a, tcc/include)"
+echo "    support files:   $ROOT_DIR/lib (crt files, libc.a, libc.so link, tcc/libtcc1.a, tcc/include)"
 echo "    musl headers:    $ROOT_DIR/include"
 echo "    The tree under $ROOT_DIR mirrors /usr in the guest."

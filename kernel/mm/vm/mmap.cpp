@@ -359,7 +359,7 @@ Mmap* Mmap::clone(PMT* newPmt, SegmentTable* newSegTable) const {
                 uint64_t srcPa  = m_pmt->translate(va);
                 if (!srcPa) continue;
 
-                void* newPage = MemoryAllocator::kallocPage();
+                void* newPage = MemoryAllocator::kallocUserPage();
                 if (!newPage) { delete child; return nullptr; }
 
                 memcpy(newPage,
@@ -435,7 +435,7 @@ uint64_t Mmap::protToPte(uint32_t prot) {
 
 bool Mmap::mapPages(uint64_t vaStart, uint64_t pages, uint64_t pteFlags) const {
     for (uint64_t i = 0; i < pages; i++) {
-        void* page = MemoryAllocator::kallocPage();
+        void* page = MemoryAllocator::kallocUserPage();
         if (!page) {
             for (uint64_t j = 0; j < i; j++) {
                 uint64_t va = vaStart + j * PAGE_SIZE;

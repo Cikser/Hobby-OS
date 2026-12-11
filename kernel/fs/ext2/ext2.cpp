@@ -10,8 +10,12 @@ static constexpr uint32_t BLOCK_BUF_SIZE = 4096;
 
 struct BlockBuf {
 
-    BlockBuf() : buf((uint8_t*)Buddy::alloc(BLOCK_BUF_SIZE)) {}
-    ~BlockBuf() { Buddy::free(buf, BLOCK_BUF_SIZE); }
+    explicit BlockBuf(bool required = true) : buf((uint8_t*)Buddy::alloc(BLOCK_BUF_SIZE)) {
+        if (!buf && required) Console::panic("Ext2: out of memory for block buffer");
+    }
+    ~BlockBuf() { if (buf) Buddy::free(buf, BLOCK_BUF_SIZE); }
+
+    bool ok() const { return buf != nullptr; }
 
     uint8_t* buf;
 };
@@ -220,7 +224,8 @@ int Ext2Mount::addDirEntry(Ext2Inode* dir, uint32_t inodeNum, const char* name, 
     if (neededLen % 4) neededLen += 4 - (neededLen % 4);
 
     uint32_t blockSize = m_blockSize;
-    BlockBuf buf;
+    BlockBuf buf(false);
+    if (!buf.ok()) return -1;
 
     uint64_t fileSize = dir->size();
     for (uint32_t fileOff = 0; fileOff < fileSize; fileOff += blockSize) {
@@ -284,7 +289,8 @@ int Ext2Mount::addDirEntry(Ext2Inode* dir, uint32_t inodeNum, const char* name, 
 
 int Ext2Mount::removeDirEntry(Ext2Inode* dir, const char* name) {
     uint32_t blockSize = m_blockSize;
-    BlockBuf buf;
+    BlockBuf buf(false);
+    if (!buf.ok()) return -1;
     uint64_t fileSize = dir->size();
     size_t nameLen = strlen(name);
 
@@ -383,6 +389,9 @@ int Ext2Mount::mkdir(VfsInode* parent, const char* path, uint32_t mode) {
     auto dir = (Ext2Inode*)parent;
     uint32_t group = (dir->inodeNum() - 1) / m_sb.s_inodes_per_group;
 
+    BlockBuf buf(false);
+    if (!buf.ok()) return -1;
+
     uint32_t num = allocInode(group, true);
     if (!num) return -1;
 
@@ -400,7 +409,6 @@ int Ext2Mount::mkdir(VfsInode* parent, const char* path, uint32_t mode) {
     raw.i_block[0] = block;
     writeRawInode(num, raw);
 
-    BlockBuf buf;
     memset(buf.buf, 0, m_blockSize);
 
     auto dot = (Ext2DirEntry*)(buf.buf);
@@ -712,7 +720,11 @@ int Ext2Inode::read(uint64_t offset, void* buf, uint64_t len) {
     uint64_t remaining = len;
     uint64_t pos = offset;
 
-    BlockBuf blockBuf;
+    BlockBuf blockBuf(false);
+    if (!blockBuf.ok()) {
+        m_mount->m_inodeMutex.signal();
+        return -1;
+    }
     while (remaining > 0) {
         uint32_t logical = pos / blockSize;
         uint32_t blockOffset = pos % blockSize;
@@ -739,7 +751,8 @@ int Ext2Inode::readdir(uint32_t index, DirEntry* dir) {
     if (!isDir() || !dir) return -1;
 
     uint32_t blockSize = m_mount->blockSize();
-    BlockBuf blockBuf;
+    BlockBuf blockBuf(false);
+    if (!blockBuf.ok()) return -1;
     uint32_t count = 0;
     uint64_t fileOff = 0;
 
@@ -781,7 +794,11 @@ int Ext2Inode::write(uint64_t offset, const void* buf, uint64_t len) {
     uint64_t remaining = len;
     offset = offset == (uint64_t)-1 ? size() : offset;
     uint64_t pos = offset;
-    BlockBuf blockBuf;
+    BlockBuf blockBuf(false);
+    if (!blockBuf.ok()) {
+        m_mount->m_inodeMutex.signal();
+        return -1;
+    }
 
     while (remaining > 0) {
         uint32_t logical = pos / blockSize;

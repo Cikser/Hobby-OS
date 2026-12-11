@@ -203,7 +203,7 @@ bool VM::handleCowFault(uint64_t faultVa) {
         PageRefCount::decRef(pa);
     }
     else {
-        void* newPage = MemoryAllocator::kallocPage();
+        void* newPage = MemoryAllocator::kallocUserPage();
         if (!newPage) return false;
 
         memcpy(newPage, (void*)MemoryLayout::p2v(pa), MemoryLayout::PAGE_SIZE);

@@ -60,7 +60,7 @@ ElfLoadInfo* ElfLoader::load(const char* path, PMT* pmt, SegmentTable* segTable)
         uint64_t pages = (offset_in_page + programHeader.p_memsz +
             MemoryLayout::PAGE_SIZE - 1) / MemoryLayout::PAGE_SIZE;
 
-        auto mem = MemoryAllocator::kallocPages(pages);
+        auto mem = MemoryAllocator::kallocUserPages(pages);
         if (!mem) {
             file->close();
             MemoryAllocator::kfree(outInfo);

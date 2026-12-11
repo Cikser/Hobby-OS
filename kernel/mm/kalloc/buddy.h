@@ -9,7 +9,7 @@ class Buddy {
 
 public:
     static void init();
-    static void* alloc(size_t size);
+    static void* alloc(size_t size, uint64_t reserve = 0);
     static void free(void* ptr, size_t size);
 
     static void print();

@@ -54,12 +54,17 @@ void Buddy::print() {
     Console::kprintf("\n");
 }
 
-void* Buddy::alloc(size_t size) {
+void* Buddy::alloc(size_t size, uint64_t reserve) {
     m_lock.acquire();
 
     int i = 0;
     while(size > (1 << (START_POW + i))){
         i++;
+    }
+    uint64_t blockSize = 1ULL << (START_POW + i);
+    if (m_freeSpace < blockSize + reserve) {
+        m_lock.release();
+        return nullptr;
     }
     int entry = i, diff = 0;
     while(m_buddy[entry + diff] == -1 && entry + diff < BUDDY_SIZE){
@@ -82,7 +87,7 @@ void* Buddy::alloc(size_t size) {
     }
     alloc = blockToPtr(m_buddy[entry]);
     m_buddy[entry] = getAtBlock(m_buddy[entry]);
-    m_freeSpace -= size;
+    m_freeSpace -= blockSize;
     m_lock.release();
     return alloc;
 }
@@ -101,7 +106,7 @@ void Buddy::free(void* ptr, size_t size) {
     int entry = getOrder(size);
     putBlock(entry, block);
     merge(entry);
-    m_freeSpace += size;
+    m_freeSpace += (uint64_t)PAGE_SIZE << entry;
 
     m_lock.release();
 }

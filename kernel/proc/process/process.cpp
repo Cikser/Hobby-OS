@@ -317,7 +317,7 @@ int Process::exec(const char* elfPath, char* argv[], char* envp[]) {
     elf->close();
     delete elf;
 
-    uint8_t* newUstack = (uint8_t*)MemoryAllocator::kallocPages(USER_STACK_SIZE / MemoryLayout::PAGE_SIZE);
+    uint8_t* newUstack = (uint8_t*)MemoryAllocator::kallocUserPages(USER_STACK_SIZE / MemoryLayout::PAGE_SIZE);
     if (!newUstack) {
         m_spaceLock.release();
         return -1;
@@ -383,7 +383,8 @@ uint64_t Process::brk(uint64_t newHeapEnd) const {
         return heapEnd;
     }
 
-    if (newHeapEnd > heapEnd + MemoryAllocator::freePages() * MemoryLayout::PAGE_SIZE) {
+    if (newHeapEnd > heapEnd &&
+        newHeapEnd - heapEnd > MemoryAllocator::userFreePages() * MemoryLayout::PAGE_SIZE) {
         m_spaceLock.release();
         return -1;
     }
@@ -394,21 +395,27 @@ uint64_t Process::brk(uint64_t newHeapEnd) const {
         uint32_t pageNum = (alignedNew - alignedOld) / MemoryLayout::PAGE_SIZE;
 
         for (uint32_t i = 0; i < pageNum; i++) {
-            auto page = (uint64_t)MemoryAllocator::kallocPage();
-            if (page == 0) {
-                m_spaceLock.release();
-                return -1;
+            auto page = (uint64_t)MemoryAllocator::kallocUserPage();
+            bool ok = page != 0;
+            if (ok) {
+                memset((void*)page, 0, MemoryLayout::PAGE_SIZE);
+                ok = m_pmt->mapPage(alignedOld + i * MemoryLayout::PAGE_SIZE,
+                                    MemoryLayout::v2p(page), PMT::PAGE_USER);
+                if (!ok) MemoryAllocator::kfreePage((void*)page);
             }
-            uint64_t pagePa = MemoryLayout::v2p(page);
-            if (m_pmt->mapPage(alignedOld + i * MemoryLayout::PAGE_SIZE,
-                               pagePa, PMT::PAGE_USER)) {
-                heapEnd = alignedOld + (i + 1) * MemoryLayout::PAGE_SIZE;
-            }
-            else {
+            if (!ok) {
+                for (uint32_t j = 0; j < i; j++) {
+                    uint64_t va = alignedOld + j * MemoryLayout::PAGE_SIZE;
+                    uint64_t pa = m_pmt->unmapPage(va);
+                    if (pa) MemoryAllocator::kfreePage((void*)MemoryLayout::p2v(pa));
+                }
+                m_pmt->clean();
+                RiscV::flushTLB();
                 m_spaceLock.release();
                 return -1;
             }
         }
+        if (pageNum) heapEnd = alignedNew;
     }
     else {
         uint64_t alignedNew = MemoryLayout::pageRoundUp(newHeapEnd);
@@ -460,7 +467,7 @@ bool Process::growStack(uint64_t addr) const {
     while (va > target) {
         va -= MemoryLayout::PAGE_SIZE;
 
-        void* page = m_pmt->translate(va) ? nullptr : MemoryAllocator::kallocPage();
+        void* page = m_pmt->translate(va) ? nullptr : MemoryAllocator::kallocUserPage();
         bool ok = page != nullptr;
         if (ok) {
             memset(page, 0, MemoryLayout::PAGE_SIZE);

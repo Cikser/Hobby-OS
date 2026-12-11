@@ -105,7 +105,7 @@ void VFS::putInode(VfsInode* inode, uint32_t inodeNum) {
         InodeCache::release(fs, inodeNum);
 }
 
-File* VFS::open(const char* path, uint32_t flags) {
+File* VFS::open(const char* path, uint32_t flags, uint32_t mode) {
     if (!s_mounts) return nullptr;
 
     VfsInode* inode = resolvePath(path, true);
@@ -130,7 +130,7 @@ File* VFS::open(const char* path, uint32_t flags) {
         }
 
         VfsMount* fs = parent->mount();
-        VfsInode* created = fs->create(parent, name);
+        VfsInode* created = fs->create(parent, name, mode);
         putInode(parent, parent->inodeNum());
 
         if (!created) {
@@ -164,7 +164,7 @@ File* VFS::open(const char* path, uint32_t flags) {
     return file;
 }
 
-int VFS::mkdir(const char* path) {
+int VFS::mkdir(const char* path, uint32_t mode) {
     if (!s_mounts) return -1;
 
     const char* name = nullptr;
@@ -180,13 +180,13 @@ int VFS::mkdir(const char* path) {
     }
 
     VfsMount* fs = parent->mount();
-    int ret = fs->mkdir(parent, name);
+    int ret = fs->mkdir(parent, name, mode);
     putInode(parent, parent->inodeNum());
     PathCache::invalidate(path);
     return ret;
 }
 
-int VFS::create(const char* path) {
+int VFS::create(const char* path, uint32_t mode) {
     if (!s_mounts) return -1;
 
     const char* name = nullptr;
@@ -202,7 +202,7 @@ int VFS::create(const char* path) {
     }
 
     VfsMount* fs = parent->mount();
-    VfsInode* created = fs->create(parent, name);
+    VfsInode* created = fs->create(parent, name, mode);
     putInode(parent, parent->inodeNum());
     if (!created) return -1;
 

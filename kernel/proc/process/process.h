@@ -54,7 +54,7 @@ public:
     File* getFile(int fd) const;
     uint64_t brk(uint64_t newHeapEnd) const;
     bool growStack(uint64_t addr) const;
-    uint64_t openFile(const char* path, uint64_t flags) const;
+    uint64_t openFile(const char* path, uint64_t flags, uint32_t mode = 0666) const;
     int closeFile(int fd) const;
     SegmentTable* segmentTable() const { return m_segTable; };
     void exit(int exitCode) override;

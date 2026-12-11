@@ -49,8 +49,8 @@ public:
     VfsInode* getRoot() override { return &m_root; }
     VfsInode* getInode(uint32_t num) override;
     void putInode(VfsInode* inode) override {}
-    int mkdir(VfsInode* parent, const char* path) override { return -1; }
-    VfsInode* create(VfsInode* parent, const char* path) override { return nullptr; }
+    int mkdir(VfsInode* parent, const char* path, uint32_t mode) override { return -1; }
+    VfsInode* create(VfsInode* parent, const char* path, uint32_t mode) override { return nullptr; }
     int unlink(VfsInode* parent, const char* path) override { return -1; }
     VfsInode* symlink(VfsInode* parent, const char* name, const char* target) override { return nullptr; }
     int rename(VfsInode* oldParent, const char* oldName, VfsInode* newParent, const char* newName) override { return -1; }

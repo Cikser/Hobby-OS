@@ -55,6 +55,7 @@ public:
     virtual VfsMount* mount() const { return nullptr; }
     virtual bool canRead() { return true; }
     virtual bool canWrite() { return true; }
+    virtual int chmod(uint32_t mode) { return -1; }
 };
 
 class VfsMount {
@@ -63,8 +64,8 @@ public:
     virtual VfsInode* getRoot() = 0;
     virtual VfsInode* getInode(uint32_t num) = 0;
     virtual void putInode(VfsInode* inode) = 0;
-    virtual int mkdir(VfsInode* parent, const char* path) = 0;
-    virtual VfsInode* create(VfsInode* parent, const char* path) = 0;
+    virtual int mkdir(VfsInode* parent, const char* path, uint32_t mode) = 0;
+    virtual VfsInode* create(VfsInode* parent, const char* path, uint32_t mode) = 0;
     virtual int unlink(VfsInode* parent, const char* path) = 0;
     virtual VfsInode* symlink(VfsInode* parent, const char* name, const char* target) = 0;
     virtual int rename(VfsInode* oldParent, const char* oldName, VfsInode* newParent, const char* newName) = 0;

@@ -32,6 +32,7 @@ Process::Process(PMT* pmt, uint64_t entry, Process* parent, FdTable* fdTable) :
     m_fdTable(nullptr),
     m_pgid(0),
     m_sid(0),
+    m_umask(022),
     m_allNext(nullptr)
 {
     m_tgid = m_pid;
@@ -485,8 +486,8 @@ bool Process::growStack(uint64_t addr) const {
     return true;
 }
 
-uint64_t Process::openFile(const char* path, uint64_t flags) const {
-    File* file = VFS::open(path, flags);
+uint64_t Process::openFile(const char* path, uint64_t flags, uint32_t mode) const {
+    File* file = VFS::open(path, flags, mode & ~m_umask & 07777);
     if (!file) return -1;
 
     int fd = m_fdTable->alloc(file);
@@ -708,7 +709,7 @@ int Process::mkdir(const char* path, uint32_t mode) const {
     char* resolved = resolveRelative(path);
     if (!resolved) return -1;
 
-    int ret = VFS::mkdir(resolved);
+    int ret = VFS::mkdir(resolved, mode & ~m_umask & 07777);
     MemoryAllocator::kfree(resolved);
     return ret;
 }

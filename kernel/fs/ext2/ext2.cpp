@@ -333,7 +333,7 @@ void Ext2Mount::putInode(VfsInode* inode) {
     delete inode;
 }
 
-VfsInode* Ext2Mount::create(VfsInode* parent, const char* path) {
+VfsInode* Ext2Mount::create(VfsInode* parent, const char* path, uint32_t mode) {
     auto dir = (Ext2Inode*)parent;
     uint32_t group = (dir->inodeNum() - 1) / m_sb.s_inodes_per_group;
 
@@ -341,7 +341,7 @@ VfsInode* Ext2Mount::create(VfsInode* parent, const char* path) {
     if (!num) return nullptr;
 
     Ext2InodeDisk raw = readRawInode(num);
-    raw.i_mode = EXT2_S_IFREG | 0644;
+    raw.i_mode = EXT2_S_IFREG | (mode & 07777);
     raw.i_links_count = 1;
     raw.i_size = 0;
     writeRawInode(num, raw);
@@ -379,7 +379,7 @@ VfsInode* Ext2Mount::symlink(VfsInode* parent, const char* name, const char* tar
     return new Ext2Inode(this, num, raw);
 }
 
-int Ext2Mount::mkdir(VfsInode* parent, const char* path) {
+int Ext2Mount::mkdir(VfsInode* parent, const char* path, uint32_t mode) {
     auto dir = (Ext2Inode*)parent;
     uint32_t group = (dir->inodeNum() - 1) / m_sb.s_inodes_per_group;
 
@@ -393,7 +393,7 @@ int Ext2Mount::mkdir(VfsInode* parent, const char* path) {
     }
 
     Ext2InodeDisk raw = {};
-    raw.i_mode = EXT2_S_IFDIR | 0755;
+    raw.i_mode = EXT2_S_IFDIR | (mode & 07777);
     raw.i_links_count = 1;
     raw.i_size = m_blockSize;
     raw.i_blocks = sectorsPerBlock();
@@ -658,6 +658,14 @@ uint32_t Ext2Inode::blockMapAlloc(uint32_t logical) {
 }
 
 VfsMount* Ext2Inode::mount() const { return m_mount; }
+
+int Ext2Inode::chmod(uint32_t mode) {
+    m_mount->m_inodeMutex.wait();
+    m_raw.i_mode = (m_raw.i_mode & 0xF000) | (mode & 07777);
+    m_mount->writeRawInode(m_num, m_raw);
+    m_mount->m_inodeMutex.signal();
+    return 0;
+}
 
 bool Ext2Inode::isDir() {
     return (m_raw.i_mode & 0xF000) == EXT2_S_IFDIR;

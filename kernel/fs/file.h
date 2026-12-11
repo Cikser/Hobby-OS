@@ -28,6 +28,7 @@ public:
     int ioctl(uint64_t req, void* argp);
     int readdir(uint32_t index, DirEntry* dir);
     int truncate(uint64_t size);
+    int chmod(uint32_t mode);
 
     static constexpr uint32_t O_RDONLY = 0x0;
     static constexpr uint32_t O_WRONLY = 0x1;

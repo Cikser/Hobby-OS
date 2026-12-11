@@ -15,9 +15,9 @@ class VFS {
 public:
     static void init();
     static int mount(const char* path, VfsMount* fs);
-    static File* open(const char* path, uint32_t flags);
-    static int mkdir(const char* path);
-    static int create(const char* path);
+    static File* open(const char* path, uint32_t flags, uint32_t mode = 0666);
+    static int mkdir(const char* path, uint32_t mode = 0777);
+    static int create(const char* path, uint32_t mode = 0666);
     static int unlink(const char* path, uint32_t flags);
     static int symlink(const char* target, const char* linkPath);
     static int rename(const char* oldPath, const char* newPath);

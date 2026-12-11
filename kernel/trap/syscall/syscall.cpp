@@ -36,6 +36,8 @@ void SyscallHandler::handle(TrapFrame* tf) {
     case SYS_MREMAP: tf->a0 = sys_mremap(tf); break;
     case SYS_GETCWD: tf->a0 = sys_getcwd(tf); break;
     case SYS_CHDIR: tf->a0 = sys_chdir(tf); break;
+    case SYS_FCHMOD: tf->a0 = sys_fchmod(tf); break;
+    case SYS_FCHMODAT: tf->a0 = sys_fchmodat(tf); break;
     case SYS_MKDIRAT: tf->a0 = sys_mkdirat(tf); break;
     case SYS_FSTAT: tf->a0 = sys_fstat(tf); break;
     case SYS_EXIT_GROUP: tf->a0 = sys_exit_group(tf); break;
@@ -332,7 +334,7 @@ uint64_t SyscallHandler::sys_openat(TrapFrame* tf) {
     AutoPath path(copyPathFromUser(filePath));
     if (!path.valid()) return (uint64_t)-LINUX_EFAULT;
 
-    uint64_t fd = PCB::runningProcess()->openFile(path, flags);
+    uint64_t fd = PCB::runningProcess()->openFile(path, flags, (uint32_t)mode);
     if ((int64_t)fd < 0) return (uint64_t)-LINUX_ENOENT;
     return fd;
 }
@@ -444,6 +446,35 @@ uint64_t SyscallHandler::sys_chdir(TrapFrame* tf) {
 
     int ret = PCB::runningProcess()->chdir(path);
     return (ret == 0) ? 0 : (uint64_t)-1;
+}
+
+uint64_t SyscallHandler::sys_fchmod(TrapFrame* tf) {
+    int fd = (int)(int64_t)tf->a0;
+    auto mode = (uint32_t)tf->a1;
+
+    File* file = PCB::runningProcess()->getFile(fd);
+    if (!file) return (uint64_t)-LINUX_EBADF;
+
+    return (uint64_t)(int64_t)file->chmod(mode & 07777);
+}
+
+uint64_t SyscallHandler::sys_fchmodat(TrapFrame* tf) {
+    int dirfd = (int)(int64_t)tf->a0;
+    auto mode = (uint32_t)tf->a2;
+
+    AutoPath path(copyPathFromUser(tf->a1));
+    if (!path.valid()) return (uint64_t)-LINUX_EFAULT;
+    if (path.path[0] == '\0') return (uint64_t)-LINUX_ENOENT;
+    if (path.path[0] != '/' && dirfd != -100) return (uint64_t)-LINUX_ENOENT;
+
+    VfsInode* inode = VFS::resolvePath(path);
+    if (!inode) return (uint64_t)-LINUX_ENOENT;
+
+    uint32_t num = inode->inodeNum();
+    int ret = inode->chmod(mode & 07777);
+    VFS::putInode(inode, num);
+
+    return (uint64_t)(int64_t)ret;
 }
 
 uint64_t SyscallHandler::sys_mkdirat(TrapFrame* tf) {

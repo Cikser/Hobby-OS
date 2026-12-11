@@ -33,6 +33,7 @@ public:
     bool isSymlink() override;
     int readlink(char* buf, uint64_t bufsize) override;
     VfsMount* mount() const override;
+    int chmod(uint32_t mode) override;
 
 private:
     friend class Ext2Mount;
@@ -53,8 +54,8 @@ public:
     VfsInode* getRoot() override;
     VfsInode* getInode(uint32_t num) override;
     void putInode(VfsInode* inode) override;
-    int mkdir(VfsInode* parent, const char* path) override;
-    VfsInode* create(VfsInode* parent, const char* path) override;
+    int mkdir(VfsInode* parent, const char* path, uint32_t mode) override;
+    VfsInode* create(VfsInode* parent, const char* path, uint32_t mode) override;
     int unlink(VfsInode* parent, const char* path) override;
     VfsInode* symlink(VfsInode* parent, const char* name, const char* target) override;
     int rename(VfsInode* oldParent, const char* oldName, VfsInode* newParent, const char* newName) override;

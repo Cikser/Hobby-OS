@@ -5067,6 +5067,108 @@ static void test_mremap_interactions(void) {
     check(before > 0 && after > 0 && before - after < 256, "mmap/mremap/munmap cycles do not leak memory");
 }
 
+/* ------------------------------------------------------------------ */
+/*  110. chmod / fchmod / fchmodat and creation modes                   */
+/* ------------------------------------------------------------------ */
+
+static int mode_of(const char* path) {
+    struct stat st;
+    if (stat(path, &st) < 0) return -1;
+    return (int)(st.st_mode & 07777);
+}
+
+static void test_chmod(void) {
+    section("110. chmod / fchmod / fchmodat and creation modes");
+
+    const char* path = "/chmod_test.txt";
+    const char* dir = "/chmod_dir";
+    const char* link = "/chmod_link";
+    struct stat st;
+    unlink(path);
+    unlink(link);
+    rmdir(dir);
+
+    mode_t old_umask = umask(022);
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    check(fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0644,
+          "O_CREAT 0666 under umask 022 creates 0644");
+    close(fd);
+    unlink(path);
+
+    umask(077);
+    fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    check(fd >= 0 && mode_of(path) == 0600, "O_CREAT 0666 under umask 077 creates 0600");
+    close(fd);
+    unlink(path);
+
+    umask(0);
+    fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    check(fd >= 0 && mode_of(path) == 0755, "O_CREAT 0755 under umask 0 keeps the execute bits");
+    close(fd);
+
+    umask(077);
+    fd = open(path, O_CREAT | O_RDWR, 0666);
+    check(fd >= 0 && mode_of(path) == 0755, "O_CREAT on an existing file leaves its mode alone");
+    close(fd);
+    unlink(path);
+
+    umask(022);
+    fd = creat(path, 0640);
+    check(fd >= 0 && mode_of(path) == 0640, "creat 0640 under umask 022 creates 0640");
+    close(fd);
+
+    check(mkdir(dir, 0777) == 0 && mode_of(dir) == 0755, "mkdir 0777 under umask 022 creates 0755");
+    check(stat(dir, &st) == 0 && S_ISDIR(st.st_mode), "mkdir result is a directory");
+    rmdir(dir);
+    umask(0);
+    check(mkdir(dir, 0700) == 0 && mode_of(dir) == 0700, "mkdir 0700 under umask 0 creates 0700");
+    umask(old_umask);
+
+    check(chmod(path, 0600) == 0 && mode_of(path) == 0600, "chmod to 0600");
+    check(stat(path, &st) == 0 && S_ISREG(st.st_mode), "chmod keeps the file type");
+    check(chmod(path, 0755) == 0 && mode_of(path) == 0755, "chmod to 0755");
+    check(chmod(path, S_IFDIR | 0640) == 0 && mode_of(path) == 0640
+          && stat(path, &st) == 0 && S_ISREG(st.st_mode), "type bits in the mode argument are ignored");
+    check(chmod(path, 0) == 0 && mode_of(path) == 0, "chmod to 0");
+
+    fd = open(path, O_RDWR);
+    check(fd >= 0, "open a file whose mode is 0");
+    check(fd >= 0 && fchmod(fd, 0444) == 0 && fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0444,
+          "fchmod through an open descriptor");
+    check(mode_of(path) == 0444, "fchmod is visible through the path");
+    close(fd);
+
+    check(chdir("/") == 0 && fchmodat(AT_FDCWD, "chmod_test.txt", 0664, 0) == 0
+          && mode_of(path) == 0664, "fchmodat with a relative path");
+    check(fchmodat(AT_FDCWD, path, 0600, 0) == 0 && mode_of(path) == 0600,
+          "fchmodat with an absolute path");
+
+    check(symlink(path, link) == 0, "create a symlink");
+    check(chmod(link, 0620) == 0 && mode_of(path) == 0620, "chmod follows a symlink");
+    check(lstat(link, &st) == 0 && S_ISLNK(st.st_mode), "the symlink stays a symlink");
+
+    check(chmod(dir, 0555) == 0 && mode_of(dir) == 0555, "chmod on a directory");
+    check(stat(dir, &st) == 0 && S_ISDIR(st.st_mode), "chmod keeps the directory type");
+
+    errno = 0;
+    check(chmod("/chmod_no_such_file", 0644) == -1 && errno == ENOENT, "chmod of a missing file is ENOENT");
+    errno = 0;
+    check(chmod("", 0644) == -1 && errno == ENOENT, "chmod of an empty path is ENOENT");
+    errno = 0;
+    check(fchmod(9999, 0644) == -1 && errno == EBADF, "fchmod of a bad descriptor is EBADF");
+    errno = 0;
+    check(syscall(SYS_fchmodat, AT_FDCWD, (void*)0, 0644) == -1 && errno == EFAULT,
+          "fchmodat with a NULL path is EFAULT");
+    errno = 0;
+    check(chmod("/proc/uptime", 0777) == -1 && errno == EPERM, "chmod on procfs is EPERM");
+
+    check(chmod(path, 0644) == 0 && mode_of(path) == 0644, "restore the file mode");
+    chmod(dir, 0755);
+    unlink(link);
+    unlink(path);
+    rmdir(dir);
+}
+
 int main(int argc, char** argv) {
     /* unbuffered stdout: output order matches the old raw-write printf,
        and nothing buffered gets duplicated across fork() */
@@ -5190,6 +5292,7 @@ int main(int argc, char** argv) {
     test_mremap_basic();
     test_mremap_fixed();
     test_mremap_interactions();
+    test_chmod();
 
     print_summary();
     return 0;

@@ -16,6 +16,8 @@ enum Syscall {
     SYS_FTRUNCATE = 46,
     SYS_FACCESSAT = 48,
     SYS_CHDIR = 49,
+    SYS_FCHMOD = 52,
+    SYS_FCHMODAT = 53,
     SYS_OPENAT = 56,
     SYS_CLOSE = 57,
     SYS_PIPE2 = 59,
@@ -100,6 +102,8 @@ private:
     static uint64_t sys_mremap(TrapFrame* tf);
     static uint64_t sys_getcwd(TrapFrame* tf);
     static uint64_t sys_chdir(TrapFrame* tf);
+    static uint64_t sys_fchmod(TrapFrame* tf);
+    static uint64_t sys_fchmodat(TrapFrame* tf);
     static uint64_t sys_mkdirat(TrapFrame* tf);
     static uint64_t sys_fstat(TrapFrame* tf);
     static uint64_t sys_exit_group(TrapFrame* tf);

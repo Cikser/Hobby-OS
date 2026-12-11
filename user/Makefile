@@ -6,7 +6,7 @@ ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 LIBC_DIR := $(ROOT_DIR)/libc
 
 MUSL_CC := $(LIBC_DIR)/bin/riscv64-linux-musl-gcc
-MUSL_FLAGS := -static -march=rv64gc -mabi=lp64d
+MUSL_FLAGS := -no-pie -march=rv64gc -mabi=lp64d
 
 test.elf: test.c
 	@if [ ! -x "$(MUSL_CC)" ]; then \

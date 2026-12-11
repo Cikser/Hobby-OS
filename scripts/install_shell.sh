@@ -60,7 +60,6 @@ make ARCH=riscv CROSS_COMPILE="riscv64-linux-musl-" allnoconfig
 echo "==> Enabling required applets..."
 
 ENABLE_SYMS="
-CONFIG_STATIC
 CONFIG_SH_IS_ASH
 CONFIG_SHELL_ASH
 CONFIG_ASH
@@ -151,7 +150,7 @@ echo "==> Resolving dependencies..."
 yes "" | make ARCH=riscv CROSS_COMPILE="riscv64-linux-musl-" oldconfig > /dev/null
 
 echo "==> Verifying required applets are enabled..."
-REQUIRED_SYMS="CONFIG_STATIC CONFIG_FEATURE_TOP_INTERACTIVE CONFIG_FEATURE_EDITING CONFIG_ASH CONFIG_ECHO CONFIG_CAT CONFIG_LS CONFIG_MKDIR CONFIG_TOUCH CONFIG_PWD CONFIG_TRUE CONFIG_FALSE CONFIG_RM CONFIG_CP CONFIG_MV"
+REQUIRED_SYMS="CONFIG_FEATURE_TOP_INTERACTIVE CONFIG_FEATURE_EDITING CONFIG_ASH CONFIG_ECHO CONFIG_CAT CONFIG_LS CONFIG_MKDIR CONFIG_TOUCH CONFIG_PWD CONFIG_TRUE CONFIG_FALSE CONFIG_RM CONFIG_CP CONFIG_MV"
 MISSING=0
 for sym in $REQUIRED_SYMS; do
   if ! grep -qxF "${sym}=y" .config; then
@@ -167,12 +166,17 @@ if [ "$MISSING" -ne 0 ]; then
 fi
 echo "==> All required applets confirmed enabled."
 
-echo "==> Compiling BusyBox statically (no-PIE)..."
+echo "==> Compiling BusyBox dynamically (no-PIE, linked against the shared musl libc)..."
 make ARCH=riscv CROSS_COMPILE="riscv64-linux-musl-" \
      CFLAGS="-march=rv64gc -mabi=lp64d -fno-pie -fno-PIC" \
      CONFIG_EXTRA_CFLAGS="-march=rv64gc -mabi=lp64d -fno-pie -fno-PIC" \
-     CONFIG_EXTRA_LDFLAGS="-static -no-pie" \
+     CONFIG_EXTRA_LDFLAGS="-no-pie" \
      -j"$(nproc)"
+
+if grep -qxF "CONFIG_STATIC=y" .config; then
+  echo "Error: CONFIG_STATIC is enabled, BusyBox must be linked dynamically."
+  exit 1
+fi
 
 if [ -f "busybox_unstripped" ]; then
   cp busybox_unstripped "$TARGET_DIR/shell"
@@ -185,3 +189,9 @@ else
   echo "Error: BusyBox binary was not compiled successfully."
   exit 1
 fi
+
+if ! riscv64-linux-musl-readelf -lW "$TARGET_DIR/shell" | grep -q "Requesting program interpreter: /lib/ld-musl-riscv64.so.1"; then
+  echo "Error: $TARGET_DIR/shell is not dynamically linked against /lib/ld-musl-riscv64.so.1."
+  exit 1
+fi
+echo "==> Verified: $TARGET_DIR/shell is dynamically linked."

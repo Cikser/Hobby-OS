@@ -73,17 +73,17 @@ Builds a `riscv64-linux-musl` GCC 12.4.0 / binutils 2.44 / musl 1.2.4 toolchain 
 ```bash
 ./scripts/install_shell.sh
 ```
-Builds BusyBox against the toolchain installed above. The applets, `ash` line editing (cursor keys, history, tab completion) and the interactive `top` are enabled by this script. It also patches BusyBox `top` so that it switches to the terminal's alternate screen on start and restores the previous screen when it exits.
+Builds BusyBox against the toolchain installed above, linked dynamically against the shared musl `libc.so` (so `/lib/libc.so` from `install_dynlink.sh` must be on the disk image for the shell to start). The applets, `ash` line editing (cursor keys, history, tab completion) and the interactive `top` are enabled by this script. It also patches BusyBox `top` so that it switches to the terminal's alternate screen on start and restores the previous screen when it exits.
 
 ```bash
 ./scripts/install_tcc.sh
 ```
-Builds [TinyCC](https://bellard.org/tcc/) for the guest (pinned commit, override with `TCC_REF`) into `tcc/`. The compiler defaults to static linking against musl, and the `tcc/usr/{include,lib,share}` tree is packed into `user/usr.tar`, which is unpacked into `/usr` on the disk image (with the compiler itself at `/bin/tcc`) so programs can be compiled and linked inside the guest. The script patches TinyCC's riscv64 linker to accept the absolute `HI20`/`LO12` relocations used by musl's non-PIC `libc.a`.
+Builds [TinyCC](https://bellard.org/tcc/) for the guest (pinned commit, override with `TCC_REF`) into `tcc/`. The compiler itself is dynamically linked against the shared musl `libc.so`, but it still produces static executables against musl's `libc.a` by default. The `tcc/usr/{include,lib,share}` tree is packed into `user/usr.tar`, which is unpacked into `/usr` on the disk image (with the compiler itself at `/bin/tcc`) so programs can be compiled and linked inside the guest. The script patches TinyCC's riscv64 linker to accept the absolute `HI20`/`LO12` relocations used by musl's non-PIC `libc.a`.
 
 ```bash
 ./scripts/install_nano.sh
 ```
-Cross-builds ncurses 6.5 (static, wide-character) and GNU nano 8.6, and writes `user/nano.elf`. The terminal descriptions for `vt100`, `linux`, `xterm`, `xterm-256color` and `screen` are compiled into ncurses, so no terminfo files are needed on the disk image. The kernel starts init with `TERM=xterm-256color`.
+Cross-builds ncurses 6.5 (static library, wide-character) and GNU nano 8.6, and writes `user/nano.elf`, which is linked dynamically against the shared musl `libc.so`. The terminal descriptions for `vt100`, `linux`, `xterm`, `xterm-256color` and `screen` are compiled into ncurses, so no terminfo files are needed on the disk image. The kernel starts init with `TERM=xterm-256color`.
 
 ```bash
 ./scripts/install_dynlink.sh
@@ -114,7 +114,7 @@ The kernel starts `/bin/sh` (BusyBox `ash`) as PID 1 with `PATH=/bin:/usr/bin`, 
 - **Line editing:** left/right arrows, Home/End, Delete, Ctrl-A/E/B/F/K/U/W, Ctrl-Left/Right, history with the up/down arrows, and tab completion. (When running under `make qemu`, QEMU captures Ctrl-A as its escape key, so press it twice to send one.)
 - **`nano <file>`:** the full editor, including saving, searching and cursor keys. It uses the terminal's alternate screen, so the previous screen comes back when you exit.
 - **`top`:** interactive BusyBox `top`; quit with `q` or Ctrl-C and the previous screen is restored.
-- **`tcc`:** compile and link C programs in the guest, for example `tcc hello.c -o hello && ./hello`. TinyCC links statically against musl by default. `tcc -run` is not supported (musl is static, and the in-memory code lands out of range of the absolute relocations).
+- **`tcc`:** compile and link C programs in the guest, for example `tcc hello.c -o hello && ./hello`. TinyCC links statically against musl by default. `tcc -run` is not supported (the in-memory code lands out of range of the absolute relocations).
 
 ## Testing
 
@@ -147,7 +147,7 @@ This project builds and runs third-party software as part of its userspace, each
 
 - **[TinyCC](https://repo.or.cz/tinycc.git)** — GNU Lesser General Public License v2.1. Provides the in-guest C compiler. `scripts/install_tcc.sh` fetches a pinned upstream commit and applies a small linker patch.
 - **[GNU nano](https://www.nano-editor.org/)** — GNU General Public License v3 or later. `scripts/install_nano.sh` downloads the upstream source tarball and builds it.
-- **[ncurses](https://invisible-island.net/ncurses/)** — X11-style license (see the `COPYING` file in the source tarball). Linked statically into nano.
+- **[ncurses](https://invisible-island.net/ncurses/)** — X11-style license (see the `COPYING` file in the source tarball). The static library is linked into nano.
 
 None of musl, BusyBox, TinyCC, nano or ncurses is linked into the kernel itself — they run as ordinary userspace programs communicating with the kernel through the syscall interface.
 

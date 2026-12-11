@@ -64,7 +64,7 @@ mkdir -p "$NCURSES_SRC" "$NANO_SRC" "$NCURSES_BUILD" "$NANO_BUILD" "$PREFIX"
 tar -xf "$SOURCES_DIR/ncurses-${NCURSES_VER}.tar.gz" -C "$NCURSES_SRC" --strip-components=1
 tar -xf "$SOURCES_DIR/nano-${NANO_VER}.tar.xz" -C "$NANO_SRC" --strip-components=1
 
-echo "==> Configuring ncurses (static, wide characters, fallback terminals: $FALLBACKS)..."
+echo "==> Configuring ncurses (static library, wide characters, fallback terminals: $FALLBACKS)..."
 cd "$NCURSES_BUILD"
 "$NCURSES_SRC/configure" \
   --build="$("$NCURSES_SRC/config.guess")" \
@@ -81,7 +81,7 @@ cd "$NCURSES_BUILD"
   --with-fallbacks="$FALLBACKS" \
   --with-tic-path="$(command -v tic)" \
   --with-infocmp-path="$(command -v infocmp)" \
-  CC="${CROSS}gcc" CFLAGS="$CFLAGS_COMMON" LDFLAGS="-static -no-pie"
+  CC="${CROSS}gcc" CFLAGS="$CFLAGS_COMMON" LDFLAGS="-no-pie"
 
 echo "==> Building ncurses..."
 make -j"$(nproc)"
@@ -114,7 +114,7 @@ cd "$NANO_BUILD"
   --enable-utf8 \
   CC="${CROSS}gcc" CFLAGS="$CFLAGS_COMMON" \
   CPPFLAGS="-I$SHIM_DIR -I$PREFIX/include -I$PREFIX/include/ncursesw" \
-  LDFLAGS="-static -no-pie -L$PREFIX/lib" \
+  LDFLAGS="-no-pie -L$PREFIX/lib" \
   NCURSESW_CFLAGS="-I$PREFIX/include -I$PREFIX/include/ncursesw" \
   NCURSESW_LIBS="-L$PREFIX/lib -lncursesw"
 
@@ -124,6 +124,11 @@ make -j"$(nproc)"
 echo "==> Installing user/nano.elf..."
 cp "$NANO_BUILD/src/nano" "$USER_ELF"
 "${CROSS}strip" "$USER_ELF"
+
+if ! "${CROSS}readelf" -lW "$USER_ELF" | grep -q "Requesting program interpreter: /lib/ld-musl-riscv64.so.1"; then
+  echo "Error: $USER_ELF is not dynamically linked against /lib/ld-musl-riscv64.so.1."
+  exit 1
+fi
 
 file "$USER_ELF"
 ls -l "$USER_ELF"

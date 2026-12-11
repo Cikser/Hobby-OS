@@ -128,7 +128,7 @@ if [ ! -f riscv64-tcc ] || [ ! -f riscv64-libtcc1.a ]; then
   exit 1
 fi
 
-echo "==> Compiling TinyCC for riscv64 with musl (static, no-PIE)..."
+echo "==> Compiling TinyCC for riscv64 with musl (dynamic, no-PIE)..."
 cd "$BUILD_DIR/target"
 "$SRC_DIR/configure" \
   --source-path="$SRC_DIR" \
@@ -143,7 +143,7 @@ cd "$BUILD_DIR/target"
   --libpaths="{B}:/usr/lib" \
   --crtprefix=/usr/lib \
   --extra-cflags="-O2 -march=rv64gc -mabi=lp64d -fno-pie" \
-  --extra-ldflags="-static -no-pie" > configure.log
+  --extra-ldflags="-no-pie" > configure.log
 
 make c2str.exe CC="$HOST_CC" > make.log
 make -j"$(nproc)" tcc >> make.log
@@ -193,8 +193,8 @@ if ! echo "$FILE_INFO" | grep -q "Type:.*EXEC" || ! echo "$FILE_INFO" | grep -q 
   echo "Error: $ROOT_DIR/bin/tcc is not a RISC-V ET_EXEC binary."
   exit 1
 fi
-if echo "$FILE_INFO" | grep -qE "INTERP|DYNAMIC"; then
-  echo "Error: $ROOT_DIR/bin/tcc is dynamically linked, the kernel can only run static binaries."
+if ! echo "$FILE_INFO" | grep -q "Requesting program interpreter: /lib/ld-musl-riscv64.so.1"; then
+  echo "Error: $ROOT_DIR/bin/tcc is not dynamically linked against /lib/ld-musl-riscv64.so.1."
   exit 1
 fi
 

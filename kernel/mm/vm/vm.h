@@ -16,6 +16,7 @@ public:
     static void clearUserPages(PMT* pmt);
 
     static bool handleCowFault(uint64_t faultVa);
+    static bool handleStackFault(uint64_t faultVa);
 
 private:
     friend class Thread;

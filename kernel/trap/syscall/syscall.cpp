@@ -1368,8 +1368,8 @@ uint64_t SyscallHandler::sys_prlimit64(TrapFrame* tf) {
         rlimit lim;
         switch (resource) {
             case RLIMIT_STACK:
-                lim.rlim_cur = PCB::USER_STACK_SIZE;
-                lim.rlim_max = PCB::USER_STACK_SIZE;
+                lim.rlim_cur = PCB::USER_STACK_MAX;
+                lim.rlim_max = PCB::USER_STACK_MAX;
                 break;
             case RLIMIT_NOFILE:
                 lim.rlim_cur = FdTable::MAX_FDS;

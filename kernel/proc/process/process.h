@@ -53,6 +53,7 @@ public:
     Process* fork();
     File* getFile(int fd) const;
     uint64_t brk(uint64_t newHeapEnd) const;
+    bool growStack(uint64_t addr) const;
     uint64_t openFile(const char* path, uint64_t flags) const;
     int closeFile(int fd) const;
     SegmentTable* segmentTable() const { return m_segTable; };
@@ -85,7 +86,10 @@ public:
         if (op & SegmentDesc::SEG_W) mmapOp |= MMAP_PROT_WRITE;
         if (op & SegmentDesc::SEG_X) mmapOp |= MMAP_PROT_EXEC;
 
-        return m_mmap->checkOperation(addr, addr + len, mmapOp);
+        if (m_mmap->checkOperation(addr, addr + len, mmapOp)) return true;
+
+        if (!growStack(addr)) return false;
+        return m_segTable->checkOperation(addr, addr + len, op);
     }
 
     pid_t pgid() const { return m_pgid; }

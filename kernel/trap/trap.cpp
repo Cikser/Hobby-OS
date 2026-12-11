@@ -109,6 +109,7 @@ void TrapHandler::handleTrap(TrapFrame* trapFrame) {
         }
         case PF_STORE: {
             if (VM::handleCowFault(stval)) break;
+            if (VM::handleStackFault(stval)) break;
             if (fromUser) {
                 userFault(trapFrame, scause, sepc, stval);
                 break;
@@ -116,7 +117,14 @@ void TrapHandler::handleTrap(TrapFrame* trapFrame) {
             Console::kprintf("store page fault: sepc=0x%lx stval=0x%lx\n", sepc, stval);
             goto kernel_panic;
         }
-        case PF_LOAD:
+        case PF_LOAD: {
+            if (VM::handleStackFault(stval)) break;
+            if (fromUser) {
+                userFault(trapFrame, scause, sepc, stval);
+                break;
+            }
+            goto kernel_panic;
+        }
         case PF_INSTRUCTION:
         case ILLEGAL_INSTRUCTION:
         case MISALIGNED_LOAD:

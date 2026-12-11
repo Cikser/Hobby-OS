@@ -37,6 +37,8 @@ Process::Process(PMT* pmt, uint64_t entry, Process* parent, FdTable* fdTable) :
     m_tgid = m_pid;
     m_startTime = TrapHandler::getTicks();
     if (parent) {
+        MemoryAllocator::kfreePages(m_ustack, USER_STACK_SIZE / MemoryLayout::PAGE_SIZE);
+        m_ustack = nullptr;
         copyExecInfo(parent);
         m_fdTable = fdTable ? fdTable : parent->m_fdTable->clone();
         m_cwdInode = parent->m_cwdInode;
@@ -428,6 +430,56 @@ uint64_t Process::brk(uint64_t newHeapEnd) const {
 
     m_spaceLock.release();
     return heapEnd;
+}
+
+bool Process::growStack(uint64_t addr) const {
+    if (addr >= USER_STACK_TOP || addr < USER_STACK_TOP - USER_STACK_MAX) return false;
+    if (!m_segTable || !m_pmt) return false;
+
+    m_spaceLock.acquire();
+
+    SegmentDesc* stack = m_segTable->stack();
+    uint64_t target = MemoryLayout::pageRoundDown(addr);
+
+    if (!stack) {
+        m_spaceLock.release();
+        return false;
+    }
+
+    if (addr >= stack->start) {
+        bool mapped = addr < stack->end && m_pmt->translate(target) != 0;
+        m_spaceLock.release();
+        return mapped;
+    }
+
+    uint64_t va = stack->start;
+    while (va > target) {
+        va -= MemoryLayout::PAGE_SIZE;
+
+        void* page = m_pmt->translate(va) ? nullptr : MemoryAllocator::kallocPage();
+        bool ok = page != nullptr;
+        if (ok) {
+            memset(page, 0, MemoryLayout::PAGE_SIZE);
+            ok = m_pmt->mapPage(va, MemoryLayout::v2p((uint64_t)page), PMT::PAGE_USER);
+            if (!ok) MemoryAllocator::kfreePage(page);
+        }
+
+        if (!ok) {
+            for (uint64_t undo = va + MemoryLayout::PAGE_SIZE; undo < stack->start;
+                 undo += MemoryLayout::PAGE_SIZE) {
+                uint64_t pa = m_pmt->unmapPage(undo);
+                if (pa) MemoryAllocator::kfreePage((void*)MemoryLayout::p2v(pa));
+            }
+            m_spaceLock.release();
+            return false;
+        }
+    }
+
+    stack->start = target;
+    RiscV::flushTLB();
+
+    m_spaceLock.release();
+    return true;
 }
 
 uint64_t Process::openFile(const char* path, uint64_t flags) const {

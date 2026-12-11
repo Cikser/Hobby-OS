@@ -173,6 +173,13 @@ void VM::clearUserPages(PMT* pmt) {
     }
 }
 
+bool VM::handleStackFault(uint64_t faultVa) {
+    Process* proc = PCB::runningProcess();
+    if (!proc) return false;
+
+    return proc->growStack(faultVa);
+}
+
 bool VM::handleCowFault(uint64_t faultVa) {
     Process* proc = PCB::runningProcess();
     if (!proc) return false;

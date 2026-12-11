@@ -41,6 +41,7 @@ public:
 
     static constexpr uint32_t KERNEL_STACK_SIZE = 4096 * 4;
     static constexpr uint32_t USER_STACK_SIZE = 4096 * 4;
+    static constexpr uint64_t USER_STACK_MAX = 2ULL * 1024 * 1024;
     static constexpr uint64_t USER_STACK_TOP = 0x0000003FFFFFF000ULL;
 
     static void yield();

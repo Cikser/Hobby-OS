@@ -2,9 +2,10 @@
 set -e
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LIBC_DIR="$PROJECT_DIR/libc"
+EXTERNAL_DIR="$PROJECT_DIR/extern"
+LIBC_DIR="$EXTERNAL_DIR/libc"
 SYSROOT="$LIBC_DIR/riscv64-linux-musl"
-TCC_DIR="$PROJECT_DIR/tcc"
+TCC_DIR="$EXTERNAL_DIR/tcc"
 SRC_DIR="$TCC_DIR/tinycc-src"
 BUILD_DIR="$TCC_DIR/build"
 ROOT_DIR="$TCC_DIR/usr"

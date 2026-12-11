@@ -2,9 +2,10 @@
 set -e
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LIBC_DIR="$PROJECT_DIR/libc"
-SHELL_DIR="$PROJECT_DIR/shell/busybox-src"
-TARGET_DIR="$PROJECT_DIR/shell"
+EXTERNAL_DIR="$PROJECT_DIR/extern"
+LIBC_DIR="$EXTERNAL_DIR/libc"
+SHELL_DIR="$EXTERNAL_DIR/shell/busybox-src"
+TARGET_DIR="$EXTERNAL_DIR/shell"
 
 echo "==> Starting BusyBox build and setup..."
 

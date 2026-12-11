@@ -68,7 +68,7 @@ Before the first build, set up the musl cross-compiler, BusyBox, TinyCC, nano an
 ```bash
 ./scripts/install_musl.sh
 ```
-Builds a `riscv64-linux-musl` GCC 12.4.0 / binutils 2.44 / musl 1.2.4 toolchain via `musl-cross-make` and installs it into `libc/` at the project root. This toolchain is used by `user/Makefile` to build musl-linked binaries (e.g. `hello_musl.elf`).
+Builds a `riscv64-linux-musl` GCC 12.4.0 / binutils 2.44 / musl 1.2.4 toolchain via `musl-cross-make` and installs it into `external/libc/`. This toolchain is used by `user/Makefile` to build musl-linked binaries (e.g. `hello_musl.elf`).
 
 ```bash
 ./scripts/install_shell.sh
@@ -78,7 +78,7 @@ Builds BusyBox against the toolchain installed above, linked dynamically against
 ```bash
 ./scripts/install_tcc.sh
 ```
-Builds [TinyCC](https://bellard.org/tcc/) for the guest (pinned commit, override with `TCC_REF`) into `tcc/`. The compiler itself is dynamically linked against the shared musl `libc.so`, and by default so are the programs it produces (interpreter `/lib/ld-musl-riscv64.so.1`, `NEEDED libc.so`); `-static` links against musl's `libc.a` instead. `/usr/lib/libc.so` is a link to `/lib/libc.so`. The `tcc/usr/{include,lib,share}` tree is packed into `user/usr.tar`, which is unpacked into `/usr` on the disk image (with the compiler itself at `/bin/tcc`) so programs can be compiled and linked inside the guest. The script patches TinyCC's riscv64 linker to accept the absolute `HI20`/`LO12` relocations used by musl's non-PIC `libc.a`.
+Builds [TinyCC](https://bellard.org/tcc/) for the guest (pinned commit, override with `TCC_REF`) into `external/tcc/`. The compiler itself is dynamically linked against the shared musl `libc.so`, and by default so are the programs it produces (interpreter `/lib/ld-musl-riscv64.so.1`, `NEEDED libc.so`); `-static` links against musl's `libc.a` instead. `/usr/lib/libc.so` is a link to `/lib/libc.so`. The `external/tcc/usr/{include,lib,share}` tree is packed into `user/usr.tar`, which is unpacked into `/usr` on the disk image (with the compiler itself at `/bin/tcc`) so programs can be compiled and linked inside the guest. The script patches TinyCC's riscv64 linker to accept the absolute `HI20`/`LO12` relocations used by musl's non-PIC `libc.a`.
 
 ```bash
 ./scripts/install_nano.sh
@@ -156,11 +156,12 @@ None of musl, BusyBox, TinyCC, nano or ncurses is linked into the kernel itself 
 ```
 kernel/       # kernel sources (mm, proc, fs, io, trap, hw)
 user/         # userspace regression suite (test.c) and rules that stage the BusyBox, tcc and nano binaries
-shell/        # BusyBox source/build output, created by scripts/install_shell.sh
-tcc/          # TinyCC source, build and guest /usr tree, created by scripts/install_tcc.sh
-nano/         # nano and ncurses sources, builds and sysroot, created by scripts/install_nano.sh
+external/     # all third-party sources, builds and toolchains (git-ignored), created by the scripts in `scripts/`
+  libc/       #   riscv64-linux-musl cross toolchain, created by scripts/install_musl.sh
+  shell/      #   BusyBox source/build output, created by scripts/install_shell.sh
+  tcc/        #   TinyCC source, build and guest /usr tree, created by scripts/install_tcc.sh
+  nano/       #   nano and ncurses sources, builds and sysroot, created by scripts/install_nano.sh
 scripts/      # userspace setup scripts (musl cross-compiler, BusyBox, TinyCC, nano, dynamic linker)
-libc/         # riscv64-linux-musl cross toolchain, created by scripts/install_musl.sh
 kernel.ld     # kernel linker script
 Makefile      # top-level build (kernel + userspace + disk image)
 ```

@@ -2,8 +2,9 @@
 set -e
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LIBC_DIR="$PROJECT_DIR/libc"
-NANO_ROOT="$PROJECT_DIR/nano"
+EXTERNAL_DIR="$PROJECT_DIR/extern"
+LIBC_DIR="$EXTERNAL_DIR/libc"
+NANO_ROOT="$EXTERNAL_DIR/nano"
 SOURCES_DIR="$NANO_ROOT/sources"
 NCURSES_SRC="$NANO_ROOT/ncurses-src"
 NANO_SRC="$NANO_ROOT/nano-src"

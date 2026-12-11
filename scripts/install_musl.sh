@@ -3,7 +3,8 @@ set -e
 
 # Determine project root directory
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LIBC_DIR="${PROJECT_ROOT}/libc"
+EXTERNAL_DIR="${PROJECT_ROOT}/extern"
+LIBC_DIR="${EXTERNAL_DIR}/libc"
 MCM_DIR="${LIBC_DIR}/musl-cross-make"
 
 GCC_VER="12.4.0"
@@ -15,7 +16,7 @@ MUSL_VER="git-v1.2.4"
 TARGET="riscv64-linux-musl"
 
 echo "=== Preparing environment in: ${LIBC_DIR} ==="
-mkdir -p "${LIBC_DIR}"
+mkdir -p "${EXTERNAL_DIR}" "${LIBC_DIR}"
 
 # 1. Clone musl-cross-make if it does not exist
 if [ ! -d "${MCM_DIR}/.git" ]; then

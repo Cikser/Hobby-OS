@@ -4,6 +4,7 @@
 #include "../../types.h"
 #include "pmt.h"
 #include "segment.h"
+#include "page_meta.h"
 
 static constexpr uint32_t MMAP_PROT_NONE = 0x0;
 static constexpr uint32_t MMAP_PROT_READ = 0x1;
@@ -89,6 +90,7 @@ public:
 private:
     uint64_t allocVA(uint64_t hint, uint64_t pages, bool fixed) const;
     static uint64_t protToPte(uint32_t prot);
+    static uint64_t pageFlags(uint64_t pa, uint32_t prot, bool shared);
     bool mapPages(uint64_t vaStart, uint64_t pages, uint64_t pteFlags) const;
     void unmapPhysical(uint64_t vaStart, uint64_t vaEnd) const;
     void insertRegion(MmapRegion* r);
@@ -96,7 +98,6 @@ private:
     bool isFree(uint64_t addr, uint64_t len) const;
     int fillFromFile(uint64_t vaStart, uint64_t pages,
                      int fd, uint64_t offset, uint64_t fileLen) const;
-    void unmapPhysicalShared(uint64_t vaStart, uint64_t vaEnd) const;
     void splitAt(uint64_t va);
     void unlinkRegion(MmapRegion* r);
     void appendExtension(MmapRegion* r, uint64_t from, uint64_t to);

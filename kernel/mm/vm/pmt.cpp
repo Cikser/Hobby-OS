@@ -97,11 +97,16 @@ void PMT::activate() const {
 }
 
 void PMT::clean() {
+    cleanLevel(2);
+}
+
+void PMT::cleanLevel(uint32_t level) {
+    if (level == 0) return;
     for (int i = 0; i < PMT_SIZE; i++) {
         uint64_t pte = m_entries[i];
         if (pteValid(pte) && !(pte & (PAGE_R | PAGE_W | PAGE_X))) {
             PMT* nextLevelTable = (PMT*)pte2table(pte);
-            nextLevelTable->clean();
+            nextLevelTable->cleanLevel(level - 1);
             if (nextLevelTable->empty()) {
                 delete nextLevelTable;
                 m_entries[i] = 0;

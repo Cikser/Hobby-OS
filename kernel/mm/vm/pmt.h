@@ -79,6 +79,7 @@ private:
     uint64_t m_entries[PMT_SIZE];
 
     uint64_t* walk(uint64_t va, bool alloc);
+    void cleanLevel(uint32_t level);
 };
 
 #endif

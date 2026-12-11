@@ -20,15 +20,9 @@ Mmap::~Mmap() {
     while (r) {
         if (r->shared && r->sharedRef) {
             r->sharedRef->refCount--;
-            if (r->sharedRef->refCount == 0) {
-                unmapPhysical(r->vaStart, r->vaEnd);
-                delete r->sharedRef;
-            } else {
-                unmapPhysicalShared(r->vaStart, r->vaEnd);
-            }
-        } else {
-            unmapPhysical(r->vaStart, r->vaEnd);
+            if (r->sharedRef->refCount == 0) delete r->sharedRef;
         }
+        unmapPhysical(r->vaStart, r->vaEnd);
         MmapRegion* next = r->next;
         delete r;
         r = next;
@@ -113,15 +107,9 @@ int Mmap::unmap(uint64_t addr, uint64_t length) {
         if (!trimLeft && !trimRight) {
             if (r->shared && r->sharedRef) {
                 r->sharedRef->refCount--;
-                if (r->sharedRef->refCount == 0) {
-                    unmapPhysical(r->vaStart, r->vaEnd);
-                    delete r->sharedRef;
-                } else {
-                    unmapPhysicalShared(r->vaStart, r->vaEnd);
-                }
-            } else {
-                unmapPhysical(r->vaStart, r->vaEnd);
+                if (r->sharedRef->refCount == 0) delete r->sharedRef;
             }
+            unmapPhysical(r->vaStart, r->vaEnd);
 
             MmapRegion* del = r;
             r = r->next;
@@ -130,10 +118,7 @@ int Mmap::unmap(uint64_t addr, uint64_t length) {
             delete del;
             continue;
         }
-        if (r->shared && r->sharedRef && r->sharedRef->refCount > 1)
-            unmapPhysicalShared(overlapStart, overlapEnd);
-        else
-            unmapPhysical(overlapStart, overlapEnd);
+        unmapPhysical(overlapStart, overlapEnd);
 
         if (trimLeft && trimRight) {
             uint64_t origEnd = r->vaEnd;
@@ -273,12 +258,13 @@ uint64_t Mmap::remap(uint64_t oldAddr, uint64_t oldLength, uint64_t newLength,
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t pa = m_pmt->unmapPage(oldAddr + i * PAGE_SIZE);
         if (!pa) continue;
-        if (m_pmt->mapPage(target + i * PAGE_SIZE, pa, pteFlags)) continue;
+        uint64_t keepFlags = pageFlags(pa, r->prot, r->shared);
+        if (m_pmt->mapPage(target + i * PAGE_SIZE, pa, keepFlags)) continue;
 
-        m_pmt->mapPage(oldAddr + i * PAGE_SIZE, pa, pteFlags);
+        m_pmt->mapPage(oldAddr + i * PAGE_SIZE, pa, keepFlags);
         for (uint64_t j = 0; j < i; j++) {
             uint64_t moved = m_pmt->unmapPage(target + j * PAGE_SIZE);
-            if (moved) m_pmt->mapPage(oldAddr + j * PAGE_SIZE, moved, pteFlags);
+            if (moved) m_pmt->mapPage(oldAddr + j * PAGE_SIZE, moved, pageFlags(moved, r->prot, r->shared));
         }
         if (extra) unmapPhysical(target + oldLen, target + newLen);
         return (uint64_t)-MMAP_ENOMEM;
@@ -327,12 +313,12 @@ int Mmap::protect(uint64_t addr, uint64_t length, uint32_t prot) {
             r->prot = prot;
     }
 
-    uint64_t pteFlags = protToPte(prot);
     for (uint64_t va = addr; va < end; va += PAGE_SIZE) {
         uint64_t pa = m_pmt->translate(va);
         if (!pa) continue;
+        MmapRegion* r = find(va);
         m_pmt->unmapPage(va);
-        m_pmt->mapPage(va, pa, pteFlags);
+        m_pmt->mapPage(va, pa, pageFlags(pa, prot, r && r->shared));
     }
 
     return 0;
@@ -376,37 +362,16 @@ void Mmap::clear() {
 }
 
 Mmap* Mmap::clone(PMT* newPmt, SegmentTable* newSegTable) const {
+    PageRefCount::init();
     auto* child = new Mmap(newPmt, newSegTable);
     if (!child) return nullptr;
 
     for (MmapRegion* r = m_head; r; r = r->next) {
         uint64_t pages = (r->vaEnd - r->vaStart) / PAGE_SIZE;
         uint64_t pteFlags = protToPte(r->prot);
-
-        if (r->shared) {
-            for (uint64_t i = 0; i < pages; i++) {
-                uint64_t va = r->vaStart + i * PAGE_SIZE;
-                uint64_t pa = m_pmt->translate(va);
-                if (pa) newPmt->mapPage(va, pa, pteFlags);
-            }
-        }
-        else {
-            for (uint64_t i = 0; i < pages; i++) {
-                uint64_t va     = r->vaStart + i * PAGE_SIZE;
-                uint64_t srcPa  = m_pmt->translate(va);
-                if (!srcPa) continue;
-
-                void* newPage = MemoryAllocator::kallocUserPage();
-                if (!newPage) { delete child; return nullptr; }
-
-                memcpy(newPage,
-                       (void*)MemoryLayout::p2v(srcPa),
-                       PAGE_SIZE);
-
-                uint64_t newPa = MemoryLayout::v2p((uint64_t)newPage);
-                newPmt->mapPage(va, newPa, pteFlags);
-            }
-        }
+        uint64_t childFlags = pteFlags;
+        bool cow = !r->shared && (pteFlags & PMT::PAGE_W);
+        if (cow) childFlags = (pteFlags & ~PMT::PAGE_W) | PMT::PAGE_COW;
 
         auto* nr = new MmapRegion();
         nr->vaStart = r->vaStart;
@@ -420,6 +385,23 @@ Mmap* Mmap::clone(PMT* newPmt, SegmentTable* newSegTable) const {
         nr->sharedRef = r->sharedRef;
         if (nr->sharedRef) nr->sharedRef->refCount++;
         child->insertRegion(nr);
+
+        for (uint64_t i = 0; i < pages; i++) {
+            uint64_t va = r->vaStart + i * PAGE_SIZE;
+            uint64_t pa = m_pmt->translate(va);
+            if (!pa) continue;
+
+            if (!newPmt->mapPage(va, pa, childFlags)) {
+                delete child;
+                return nullptr;
+            }
+            PageRefCount::incRef(pa);
+
+            if (cow) {
+                m_pmt->unmapPage(va);
+                m_pmt->mapPage(va, pa, childFlags);
+            }
+        }
     }
 
     child->m_nextHint = m_nextHint;
@@ -462,6 +444,13 @@ uint64_t Mmap::allocVA(uint64_t hint, uint64_t pages, bool fixed) const {
     }
 }
 
+uint64_t Mmap::pageFlags(uint64_t pa, uint32_t prot, bool shared) {
+    uint64_t flags = protToPte(prot);
+    if (!shared && (flags & PMT::PAGE_W) && PageRefCount::getRef(pa) > 1)
+        flags = (flags & ~PMT::PAGE_W) | PMT::PAGE_COW;
+    return flags;
+}
+
 uint64_t Mmap::protToPte(uint32_t prot) {
     uint64_t flags = PMT::PAGE_V | PMT::PAGE_U;
     if (prot & MMAP_PROT_READ) flags |= PMT::PAGE_R;
@@ -501,7 +490,8 @@ bool Mmap::mapPages(uint64_t vaStart, uint64_t pages, uint64_t pteFlags) const {
 void Mmap::unmapPhysical(uint64_t vaStart, uint64_t vaEnd) const {
     for (uint64_t va = vaStart; va < vaEnd; va += PAGE_SIZE) {
         uint64_t pa = m_pmt->unmapPage(va);
-        if (pa) MemoryAllocator::kfreePage((void*)MemoryLayout::p2v(pa));
+        if (pa && PageRefCount::decRef(pa))
+            MemoryAllocator::kfreePage((void*)MemoryLayout::p2v(pa));
     }
 }
 
@@ -554,12 +544,6 @@ int Mmap::fillFromFile(uint64_t vaStart, uint64_t pages,
         remaining -= (uint64_t)n;
     }
     return 0;
-}
-
-void Mmap::unmapPhysicalShared(uint64_t vaStart, uint64_t vaEnd) const {
-    for (uint64_t va = vaStart; va < vaEnd; va += PAGE_SIZE) {
-        m_pmt->unmapPage(va);
-    }
 }
 
 bool Mmap::checkOperation(uint64_t va_start, uint64_t va_end, uint32_t op) const {

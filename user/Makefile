@@ -8,20 +8,13 @@ LIBC_DIR := $(ROOT_DIR)/libc
 MUSL_CC := $(LIBC_DIR)/bin/riscv64-linux-musl-gcc
 MUSL_FLAGS := -static -march=rv64gc -mabi=lp64d
 
-CFLAGS := -nostdlib -nostdinc -fno-builtin -fno-stack-protector \
-          -march=rv64gc -mabi=lp64d -mcmodel=medany -g
-
-init.elf: init.c init.ld syscall.h
-	$(CC) $(CFLAGS) -c init.c -o init.o
-	$(LD) -T init.ld -o init.elf init.o
-
-musl.elf: musl.c
+test.elf: test.c
 	@if [ ! -x "$(MUSL_CC)" ]; then \
 		echo "musl toolchain not found at $(MUSL_CC)"; \
 		echo "run: ./scripts/install_musl.sh"; \
 		exit 1; \
 	fi
-	$(MUSL_CC) $(MUSL_FLAGS) -o musl.elf musl.c
+	$(MUSL_CC) $(MUSL_FLAGS) -o test.elf test.c
 
 shell.elf: ../shell/shell
 	@cp ../shell/shell shell.elf

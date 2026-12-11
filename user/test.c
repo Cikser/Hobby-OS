@@ -1,4 +1,114 @@
-#include "syscall.h"
+/*
+ * init.c — kernel stress test suite, built against musl libc.
+ *
+ * Everything goes through musl wrappers. Raw syscall() (still musl's) is
+ * used only where the musl wrapper would hide the kernel behaviour under
+ * test:
+ *   - brk:            musl brk() always fails with ENOMEM by design
+ *   - futex:          no public wrapper
+ *   - set_tid_address, statx (musl < 1.2.5): no public wrapper
+ *   - bad-pointer cases where musl touches the buffer itself (fstat/stat
+ *     copy through a local kstat, gettimeofday goes via clock_gettime,
+ *     getcwd(NULL) allocates, mprotect rounds the range, readlink with
+ *     bufsize 0 substitutes a dummy buffer, dup3/dup2 handle old==new in
+ *     userspace)
+ */
+
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/membarrier.h>
+#include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+
+/* futex ops (musl has no public <linux/futex.h> equivalent) */
+#ifndef FUTEX_WAIT
+#define FUTEX_WAIT 0
+#define FUTEX_WAKE 1
+#endif
+
+/* statx: own struct + raw syscall, so this builds on musl 1.2.4 and
+ * does not clash with struct statx from musl >= 1.2.5. */
+#ifndef STATX_ALL
+#define STATX_ALL 0x00000FFFU
+#endif
+
+struct kstatx_timestamp {
+    int64_t  tv_sec;
+    uint32_t tv_nsec;
+    uint32_t _pad;
+};
+
+struct kstatx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t _pad1;
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    struct kstatx_timestamp stx_atime;
+    struct kstatx_timestamp stx_btime;
+    struct kstatx_timestamp stx_ctime;
+    struct kstatx_timestamp stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t _spare[14];
+};
+
+/* Linux ABI: stx_ino at 0x20, 0x100 bytes total */
+_Static_assert(offsetof(struct kstatx, stx_ino) == 0x20, "statx layout");
+_Static_assert(offsetof(struct kstatx, stx_atime) == 0x40, "statx layout");
+_Static_assert(sizeof(struct kstatx) == 0x100, "statx layout");
+
+/* ------------------------------------------------------------------ */
+/*  thin raw-syscall helpers (musl syscall(): -1 + errno on failure)   */
+/* ------------------------------------------------------------------ */
+
+static void* sys_brk(void* addr) {
+    return (void*)syscall(SYS_brk, addr);
+}
+
+static long futex(uint32_t* uaddr, int op, uint32_t val, long timeout) {
+    return syscall(SYS_futex, uaddr, op, val, timeout, 0, 0);
+}
+
+static int sys_statx(int dirfd, const char* path, int flags,
+                     unsigned int mask, struct kstatx* buf) {
+    return (int)syscall(SYS_statx, dirfd, path, flags, mask, buf);
+}
+
+/* argv[1] marker for the execve tests: the re-executed init exits 0 */
+#define REEXEC_ARG "--reexec-test"
 
 #define PASS "\033[32mPASS\033[0m"
 #define FAIL "\033[31mFAIL\033[0m"
@@ -69,7 +179,8 @@ static void test_identity(void) {
     check(getegid() == 0, "getegid == 0");
 
     printf("    pid=%d uid=%u euid=%u gid=%u egid=%u\n",
-           pid, getuid(), geteuid(), getgid(), getegid());
+           (int)pid, (unsigned)getuid(), (unsigned)geteuid(),
+           (unsigned)getgid(), (unsigned)getegid());
 }
 
 /* ------------------------------------------------------------------ */
@@ -79,13 +190,17 @@ static void test_identity(void) {
 static void test_set_tid_address(void) {
     section("2. set_tid_address");
 
-    int tid_word = 0;
-    pid_t ret = set_tid_address(&tid_word);
-    check(ret == getpid(), "set_tid_address returns current pid");
+    /* static, not stack: the kernel keeps the pointer for the thread's
+       lifetime and clears it on exit */
+    static int tid_word = 0;
+    static int tid_word2 = 0;
 
-    int zero = 0;
-    ret = set_tid_address(&zero);
-    check(ret >= 0, "set_tid_address with stack var");
+    pid_t ret = (pid_t)syscall(SYS_set_tid_address, &tid_word);
+    check(ret == getpid(), "set_tid_address returns current pid");
+    check(ret == gettid(), "set_tid_address returns gettid()");
+
+    ret = (pid_t)syscall(SYS_set_tid_address, &tid_word2);
+    check(ret >= 0, "set_tid_address second call");
 }
 
 /* ------------------------------------------------------------------ */
@@ -185,7 +300,7 @@ static void test_writev_readv(void) {
     ssize_t w = writev(STDOUT_FILENO, iov, 3);
     check(w == (ssize_t)(strlen(p1)+strlen(p2)+strlen(p3)), "writev 3 iovecs to stdout");
 
-    int fd = open("/writev_test.txt", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/writev_test.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
         const char* a = "AAAA";
         const char* b = "BBBB";
@@ -233,7 +348,7 @@ static void test_open_close(void) {
     fd = open("/nonexistent_file_xyz.txt", O_RDONLY);
     check(fd < 0, "open nonexistent file fails");
 
-    fd = creat("/creat_test.txt");
+    fd = creat("/creat_test.txt", 0644);
     check(fd >= 0, "creat new file");
     if (fd >= 0) close(fd);
 
@@ -313,10 +428,11 @@ static void test_fstat(void) {
            (unsigned long long)st.st_ino, (long long)st.st_size,
            st.st_mode, st.st_nlink);
 
-    r = fstat(fd, (struct stat*)0);
+    /* musl fstat copies through a local kstat -> raw syscall for bad ptrs */
+    r = (int)syscall(SYS_fstat, fd, (struct stat*)0);
     check(r < 0, "fstat(fd, NULL) fails");
 
-    r = fstat(fd, (struct stat*)0x10);
+    r = (int)syscall(SYS_fstat, fd, (struct stat*)0x10);
     check(r < 0, "fstat(fd, bad ptr) fails");
 
     r = fstat(-1, &st);
@@ -333,12 +449,12 @@ static void test_fs_dirs(void) {
     section("10. getcwd / chdir / mkdir");
 
     char cwd[256];
-    int r = getcwd(cwd, 256);
-    check(r == 0, "getcwd in root");
-    check(cwd[0] == '/', "cwd starts with /");
-    printf("    initial cwd: %s\n", cwd);
+    char* p = getcwd(cwd, 256);
+    check(p == cwd, "getcwd in root");
+    check(p && cwd[0] == '/', "cwd starts with /");
+    if (p) printf("    initial cwd: %s\n", cwd);
 
-    r = mkdir("/test_dir_a", 0755);
+    int r = mkdir("/test_dir_a", 0755);
     check(r == 0, "mkdir /test_dir_a");
 
     r = mkdir("/test_dir_a", 0755);
@@ -350,9 +466,9 @@ static void test_fs_dirs(void) {
     r = chdir("/test_dir_a");
     check(r == 0, "chdir into /test_dir_a");
 
-    r = getcwd(cwd, 256);
-    check(r == 0, "getcwd after chdir");
-    check(strcmp(cwd, "/test_dir_a") == 0, "cwd == /test_dir_a");
+    p = getcwd(cwd, 256);
+    check(p == cwd, "getcwd after chdir");
+    check(p && strcmp(cwd, "/test_dir_a") == 0, "cwd == /test_dir_a");
 
     r = chdir("/test_dir_a");
     check(r == 0, "chdir same dir ok");
@@ -363,14 +479,14 @@ static void test_fs_dirs(void) {
     r = chdir("subdir_rel");
     check(r == 0, "chdir relative");
 
-    r = getcwd(cwd, 256);
-    check(r == 0, "getcwd after relative chdir");
-    check(strcmp(cwd, "/test_dir_a/subdir_rel") == 0, "cwd == /test_dir_a/subdir_rel");
+    p = getcwd(cwd, 256);
+    check(p == cwd, "getcwd after relative chdir");
+    check(p && strcmp(cwd, "/test_dir_a/subdir_rel") == 0, "cwd == /test_dir_a/subdir_rel");
 
     r = chdir("..");
     check(r == 0, "chdir ..");
-    getcwd(cwd, 256);
-    check(strcmp(cwd, "/test_dir_a") == 0, "cwd back to /test_dir_a");
+    p = getcwd(cwd, 256);
+    check(p && strcmp(cwd, "/test_dir_a") == 0, "cwd back to /test_dir_a");
 
     r = chdir("/");
     check(r == 0, "chdir /");
@@ -381,11 +497,17 @@ static void test_fs_dirs(void) {
     r = chdir((const char*)0);
     check(r < 0, "chdir(NULL) fails");
 
-    r = getcwd((char*)0, 256);
-    check(r < 0, "getcwd(NULL) fails");
+    /* musl getcwd(NULL, n) allocates a buffer -> raw syscall */
+    r = (int)syscall(SYS_getcwd, (char*)0, 256);
+    check(r < 0, "getcwd(NULL) fails (raw syscall)");
 
-    r = getcwd(cwd, 1);
-    check(r < 0, "getcwd buffer too small fails");
+    p = getcwd(cwd, 1);
+    check(p == NULL, "getcwd buffer too small fails");
+
+    /* musl extension path: getcwd(NULL, 0) returns a malloc'd copy */
+    char* dyn = getcwd(NULL, 0);
+    check(dyn != NULL && dyn[0] == '/', "getcwd(NULL, 0) returns malloc'd path (musl)");
+    free(dyn);
 
     r = mkdir((const char*)0, 0755);
     check(r < 0, "mkdir(NULL) fails");
@@ -401,7 +523,7 @@ static void test_fs_dirs(void) {
 static void test_file_rw(void) {
     section("11. file read/write/seek cycle");
 
-    int fd = open("/rwtest.txt", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/rwtest.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "open O_RDWR|O_CREAT|O_TRUNC");
     if (fd < 0) return;
 
@@ -455,7 +577,7 @@ static void test_file_rw(void) {
 
     close(fd);
 
-    fd = open("/rwtest_append.txt", O_WRONLY | O_CREAT | O_APPEND);
+    fd = open("/rwtest_append.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
     check(fd >= 0, "open O_APPEND");
     if (fd >= 0) {
         write(fd, "aaa", 3);
@@ -468,7 +590,7 @@ static void test_file_rw(void) {
         unlink("/rwtest_append.txt");
     }
 
-    fd = open("/large_rw.txt", O_RDWR | O_CREAT | O_TRUNC);
+    fd = open("/large_rw.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
         char block[512];
         memset(block, 0xAB, 512);
@@ -496,7 +618,7 @@ static void test_creat_fstat(void) {
     section("12. creat + fstat consistency");
 
     const char* path = "/fstat_creat.txt";
-    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "create file for creat+fstat test");
     if (fd < 0) return;
 
@@ -549,12 +671,12 @@ static void test_fd_limit(void) {
 static void test_brk(void) {
     section("14. brk");
 
-    uint64_t initial = (uint64_t)brk((void*)0);
+    uint64_t initial = (uint64_t)sys_brk((void*)0);
     check(initial > 0, "brk(0) returns current break");
     printf("    initial brk: 0x%lx\n", (unsigned long)initial);
 
     uint64_t target = initial + 4096;
-    uint64_t res = (uint64_t)brk((void*)target);
+    uint64_t res = (uint64_t)sys_brk((void*)target);
     check(res == target, "brk grow by 4096");
 
     char* p = (char*)initial;
@@ -563,23 +685,23 @@ static void test_brk(void) {
     for (int i = 0; i < 4096; i++) if (p[i] != (char)(i & 0xFF)) { ok = 0; break; }
     check(ok, "brk memory writable and readable");
 
-    res = (uint64_t)brk((void*)initial);
+    res = (uint64_t)sys_brk((void*)initial);
     check(res == initial, "brk shrink back to initial");
 
-    res = (uint64_t)brk((void*)0x7FFFFFFFFFFFFFFFULL);
+    res = (uint64_t)sys_brk((void*)0x7FFFFFFFFFFFFFFFULL);
     check(res != 0x7FFFFFFFFFFFFFFFULL, "extreme brk rejected");
 
-    res = (uint64_t)brk((void*)0x100);
+    res = (uint64_t)sys_brk((void*)0x100);
     check(res != 0x100, "brk below heap base rejected");
 
-    uint64_t cur = (uint64_t)brk((void*)0);
+    uint64_t cur = (uint64_t)sys_brk((void*)0);
     check(cur == initial, "brk still at initial after failed attempts");
 
     uint64_t mb = initial;
     int allocs = 0;
     while (1) {
         uint64_t next = mb + (1024 * 1024);
-        uint64_t r2 = (uint64_t)brk((void*)next);
+        uint64_t r2 = (uint64_t)sys_brk((void*)next);
         if (r2 != next) break;
         mb = next;
         allocs++;
@@ -588,7 +710,7 @@ static void test_brk(void) {
     printf("    brk grew %d MB before OOM or limit\n", allocs);
     check(allocs > 0, "brk can allocate at least 1 MB");
 
-    uint64_t reset = (uint64_t)brk((void*)initial);
+    uint64_t reset = (uint64_t)sys_brk((void*)initial);
     check(reset == initial, "brk reset to initial after stress");
 }
 
@@ -662,7 +784,8 @@ static void test_mmap(void) {
     r = munmap((void*)0, 0);
     check(r < 0, "munmap length=0 fails");
 
-    r = mprotect((void*)0x1, 4096, PROT_READ);
+    /* musl mprotect rounds start down to a page -> raw syscall */
+    r = (int)syscall(SYS_mprotect, (void*)0x1, 4096, PROT_READ);
     check(r < 0, "mprotect unaligned fails");
 }
 
@@ -674,7 +797,7 @@ static void test_mmap_file(void) {
     section("16. mmap file-backed");
 
     const char* path = "/mmap_file_test.bin";
-    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "create mmap test file");
     if (fd < 0) return;
 
@@ -722,12 +845,12 @@ static void test_fork_basic(void) {
     if (child == 0) {
         check(getpid() != parent_pid, "child has different pid");
         check(getpid() > 0, "child pid > 0");
-        exit(42);
+        _exit(42);
     }
 
     check(child > 0, "fork returns child pid > 0 to parent");
     int status = 0;
-    pid_t w = waitpid(child, &status);
+    pid_t w = waitpid(child, &status, 0);
     check(w == child, "waitpid returns correct child pid");
     check(WEXITSTATUS(status) == 42, "child exit code == 42");
 }
@@ -744,10 +867,10 @@ static void test_fork_memory(void) {
 
     if (child == 0) {
         shared_before = 0;
-        exit(0);
+        _exit(0);
     }
 
-    waitpid(child, (int*)0);
+    waitpid(child, (int*)0, 0);
     check(shared_before == 999, "parent variable unaffected by child write");
 
     char* heap = (char*)malloc(4096);
@@ -756,9 +879,9 @@ static void test_fork_memory(void) {
         child = fork();
         if (child == 0) {
             memset(heap, 0xBB, 4096);
-            exit(0);
+            _exit(0);
         }
-        waitpid(child, (int*)0);
+        waitpid(child, (int*)0, 0);
         int ok = 1;
         for (int i = 0; i < 4096; i++) if ((unsigned char)heap[i] != 0xAA) { ok = 0; break; }
         check(ok, "parent heap unmodified after child overwrote its copy");
@@ -772,10 +895,10 @@ static void test_fork_memory(void) {
         child = fork();
         if (child == 0) {
             ((char*)mp)[0] = 0x22;
-            exit((int)(unsigned char)((char*)mp)[0]);
+            _exit((int)(unsigned char)((char*)mp)[0]);
         }
         int st = 0;
-        waitpid(child, &st);
+        waitpid(child, &st, 0);
         check(WEXITSTATUS(st) == 0x22, "child saw its own mmap write");
         check(((unsigned char*)mp)[0] == 0x11, "parent mmap unaffected by child");
         munmap(mp, 4096);
@@ -789,7 +912,7 @@ static void test_fork_memory(void) {
 static void test_fork_fd_inherit(void) {
     section("19. fork fd inheritance");
 
-    int fd = open("/fork_fd_test.txt", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/fork_fd_test.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "create file for fork fd test");
     if (fd < 0) return;
     write(fd, "parent", 6);
@@ -799,10 +922,10 @@ static void test_fork_fd_inherit(void) {
         lseek(fd, 0, SEEK_SET);
         char buf[8];
         int r = (int)read(fd, buf, 6);
-        exit(r == 6 ? 0 : 1);
+        _exit(r == 6 ? 0 : 1);
     }
     int st = 0;
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
     check(WEXITSTATUS(st) == 0, "child can read from inherited fd");
 
     close(fd);
@@ -819,14 +942,14 @@ static void test_fork_chain(void) {
     if (c1 == 0) {
         pid_t c2 = fork();
         if (c2 == 0) {
-            exit(77);
+            _exit(77);
         }
         int st = 0;
-        waitpid(c2, &st);
-        exit(WEXITSTATUS(st) == 77 ? 0 : 1);
+        waitpid(c2, &st, 0);
+        _exit(WEXITSTATUS(st) == 77 ? 0 : 1);
     }
     int st = 0;
-    waitpid(c1, &st);
+    waitpid(c1, &st, 0);
     check(WEXITSTATUS(st) == 0, "fork chain: grandchild exit propagates correctly");
 }
 
@@ -837,10 +960,10 @@ static void test_fork_chain(void) {
 static void test_wait_no_children(void) {
     section("21. wait on no children");
 
-    pid_t r = waitpid(-1, (int*)0);
+    pid_t r = waitpid(-1, (int*)0, 0);
     check(r < 0, "waitpid with no children returns <0");
 
-    r = waitpid(99999, (int*)0);
+    r = waitpid(99999, (int*)0, 0);
     check(r < 0, "waitpid nonexistent pid returns <0");
 }
 
@@ -855,9 +978,9 @@ static void test_exit_codes(void) {
     int n = (int)(sizeof(codes)/sizeof(codes[0]));
     for (int i = 0; i < n; i++) {
         pid_t c = fork();
-        if (c == 0) exit(codes[i]);
+        if (c == 0) _exit(codes[i]);
         int st = 0;
-        waitpid(c, &st);
+        waitpid(c, &st, 0);
         check(WEXITSTATUS(st) == codes[i], "exit code round-trip");
     }
 }
@@ -871,31 +994,31 @@ static void test_execve(void) {
 
     pid_t child = fork();
     if (child == 0) {
-        const char* argv[] = { "/bin/init", 0 };
+        const char* argv[] = { "/bin/kernel_test", REEXEC_ARG, 0 };
         const char* envp[] = { 0 };
-        int r = execve("/bin/init", (char* const*)argv, (char* const*)envp);
-        exit(r < 0 ? 200 : 201);
+        int r = execve("/bin/kernel_test", (char* const*)argv, (char* const*)envp);
+        _exit(r < 0 ? 200 : 201);
     }
     int st = 0;
-    waitpid(child, &st);
-    check(WEXITSTATUS(st) == 0, "execve /bin/init succeeds (exits 0)");
+    waitpid(child, &st, 0);
+    check(WEXITSTATUS(st) == 0, "execve /bin/kernel_test succeeds (exits 0)");
 
     child = fork();
     if (child == 0) {
         const char* argv[] = { 0 };
         const char* envp[] = { 0 };
         execve("/nonexistent_binary", (char* const*)argv, (char* const*)envp);
-        exit(123);
+        _exit(123);
     }
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
     check(WEXITSTATUS(st) == 123, "execve nonexistent binary fails, falls through");
 
     child = fork();
     if (child == 0) {
         execve((const char*)0, (char* const*)0, (char* const*)0);
-        exit(124);
+        _exit(124);
     }
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
     check(WEXITSTATUS(st) == 124, "execve NULL path fails");
 }
 
@@ -911,7 +1034,7 @@ static void test_fork_bomb(void) {
     for (int i = 0; i < 512; i++) {
         pids[i] = (int)fork();
         if (pids[i] < 0) break;
-        if (pids[i] == 0) exit(i & 0xFF);
+        if (pids[i] == 0) _exit(i & 0xFF);
         count++;
     }
     printf("    forked %d children\n", count);
@@ -920,7 +1043,7 @@ static void test_fork_bomb(void) {
     int reaped = 0;
     for (int i = 0; i < count; i++) {
         int st = 0;
-        pid_t r = waitpid(pids[i], &st);
+        pid_t r = waitpid(pids[i], &st, 0);
         if (r == (pid_t)pids[i]) reaped++;
     }
     check(reaped == count, "fork bomb: all children reaped");
@@ -947,10 +1070,10 @@ static void test_fork_mmap_shared(void) {
     if (child == 0) {
         int saw = ((unsigned char*)p)[0];
         ((char*)p)[0] = 0x02;
-        exit(saw == 0x01 ? 0 : 1);
+        _exit(saw == 0x01 ? 0 : 1);
     }
     int st = 0;
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
     check(WEXITSTATUS(st) == 0, "child read parent value in shared mapping");
     check(((unsigned char*)p)[0] == 0x02, "parent sees child write via MAP_SHARED");
 
@@ -962,15 +1085,15 @@ static void test_fork_mmap_shared(void) {
 /* ------------------------------------------------------------------ */
 
 static void fork_tree(int depth) {
-    if (depth == 0) { exit(0); }
+    if (depth == 0) { _exit(0); }
     pid_t a = fork();
     if (a == 0) fork_tree(depth - 1);
     pid_t b = fork();
     if (b == 0) fork_tree(depth - 1);
     int s;
-    waitpid(a, &s);
-    waitpid(b, &s);
-    exit(0);
+    waitpid(a, &s, 0);
+    waitpid(b, &s, 0);
+    _exit(0);
 }
 
 static void test_fork_tree(void) {
@@ -979,12 +1102,12 @@ static void test_fork_tree(void) {
     pid_t root = fork();
     if (root == 0) fork_tree(4);
     int st = 0;
-    waitpid(root, &st);
+    waitpid(root, &st, 0);
     check(st == 0, "fork tree depth 4 (16 leaves) completes");
 
     root = fork();
     if (root == 0) fork_tree(5);
-    waitpid(root, &st);
+    waitpid(root, &st, 0);
     check(st == 0, "fork tree depth 5 (32 leaves) completes");
 }
 
@@ -995,12 +1118,12 @@ static void test_fork_tree(void) {
 static void test_memory_stress(void) {
     section("27. memory stress via brk");
 
-    uint64_t base = (uint64_t)brk((void*)0);
+    uint64_t base = (uint64_t)sys_brk((void*)0);
     uint64_t cur  = base;
 
     for (int i = 0; i < 16; i++) {
         uint64_t nb = cur + 1024 * 1024;
-        uint64_t r  = (uint64_t)brk((void*)nb);
+        uint64_t r  = (uint64_t)sys_brk((void*)nb);
         if (r != nb) { printf("    OOM at %d MB\n", i+1); break; }
         char* p = (char*)cur;
         for (int j = 0; j < 1024 * 1024; j++) p[j] = (char)((i + j) & 0xFF);
@@ -1019,10 +1142,10 @@ static void test_memory_stress(void) {
     }
     check(ok, "brk stress: all written data verified");
 
-    uint64_t r = (uint64_t)brk((void*)base);
+    uint64_t r = (uint64_t)sys_brk((void*)base);
     check(r == base, "brk stress: full reset succeeds");
 
-    uint64_t after = (uint64_t)brk((void*)0);
+    uint64_t after = (uint64_t)sys_brk((void*)0);
     check(after == base, "brk back to base after stress");
 }
 
@@ -1111,23 +1234,23 @@ static void test_mmap_fork_isolation(void) {
     if (parent_map == MAP_FAILED) return;
     ((char*)parent_map)[0] = 0x55;
 
-    uint64_t parent_brk = (uint64_t)brk((void*)0);
+    uint64_t parent_brk = (uint64_t)sys_brk((void*)0);
 
     pid_t child = fork();
     if (child == 0) {
         ((char*)parent_map)[0] = 0x66;
         uint64_t nb = parent_brk + 4096 * 16;
-        brk((void*)nb);
+        sys_brk((void*)nb);
         munmap(parent_map, 4096);
-        exit(0);
+        _exit(0);
     }
     int st = 0;
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
 
     check(((unsigned char*)parent_map)[0] == 0x55,
           "parent mmap value unchanged after child modified its copy");
 
-    uint64_t after_brk = (uint64_t)brk((void*)0);
+    uint64_t after_brk = (uint64_t)sys_brk((void*)0);
     check(after_brk == parent_brk,
           "parent brk unaffected by child brk call");
 
@@ -1141,7 +1264,7 @@ static void test_mmap_fork_isolation(void) {
 static void test_unlink(void) {
     section("31. filesystem unlink");
 
-    int fd = open("/to_delete.txt", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/to_delete.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "create file to unlink");
     if (fd >= 0) {
         write(fd, "bye", 3);
@@ -1168,7 +1291,7 @@ static void test_unlink(void) {
 static void test_readv_writev_stress(void) {
     section("32. readv/writev stress");
 
-    int fd = open("/iov_stress.bin", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/iov_stress.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "open file for iov stress");
     if (fd < 0) return;
 
@@ -1239,7 +1362,7 @@ static void test_deep_path(void) {
     getcwd(cwd, 256);
     check(strcmp(cwd, "/deep/a/b") == 0, "cwd correct after ../.. from depth 5");
 
-    int fd = open("/deep/a/b/c/d/file.txt", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/deep/a/b/c/d/file.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "create file at depth 5");
     if (fd >= 0) {
         write(fd, "deep", 4);
@@ -1275,19 +1398,9 @@ static void test_many_files(void) {
     char path[256];
 
     for (int i = 0; i < 64; i++) {
-        path[0] = '/'; path[1] = 'm'; path[2] = 'a'; path[3] = 'n';
-        path[4] = 'y'; path[5] = '/'; path[6] = 'f';
-        char num[8];
-        itoa(i, num, 10);
-        int nl = (int)strlen(num);
-        for (int k = 0; k < nl; k++) path[7 + k] = num[k];
-        path[7 + nl] = '.';
-        path[7 + nl + 1] = 't';
-        path[7 + nl + 2] = 'x';
-        path[7 + nl + 3] = 't';
-        path[7 + nl + 4] = '\0';
+        snprintf(path, sizeof(path), "/many/f%d.txt", i);
 
-        int fd = open(path, O_RDWR | O_CREAT | O_TRUNC);
+        int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) break;
         char hdr[4];
         hdr[0] = 'F'; hdr[1] = (char)i; hdr[2] = 0; hdr[3] = 0;
@@ -1300,15 +1413,7 @@ static void test_many_files(void) {
 
     int ok = 1;
     for (int i = 0; i < created; i++) {
-        path[0] = '/'; path[1] = 'm'; path[2] = 'a'; path[3] = 'n';
-        path[4] = 'y'; path[5] = '/'; path[6] = 'f';
-        char num[8];
-        itoa(i, num, 10);
-        int nl = (int)strlen(num);
-        for (int k = 0; k < nl; k++) path[7 + k] = num[k];
-        path[7 + nl] = '.'; path[7 + nl + 1] = 't';
-        path[7 + nl + 2] = 'x'; path[7 + nl + 3] = 't';
-        path[7 + nl + 4] = '\0';
+        snprintf(path, sizeof(path), "/many/f%d.txt", i);
 
         int fd = open(path, O_RDONLY);
         if (fd < 0) { ok = 0; break; }
@@ -1328,7 +1433,7 @@ static void test_many_files(void) {
 static void test_large_file(void) {
     section("35. large file (indirect blocks)");
 
-    int fd = open("/large_indirect.bin", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/large_indirect.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "create large file");
     if (fd < 0) return;
 
@@ -1390,7 +1495,7 @@ static void test_flags_enforcement(void) {
         close(fd);
     }
 
-    fd = open("/flags_wo.txt", O_WRONLY | O_CREAT | O_TRUNC);
+    fd = open("/flags_wo.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "open O_WRONLY");
     if (fd >= 0) {
         write(fd, "hello", 5);
@@ -1401,7 +1506,7 @@ static void test_flags_enforcement(void) {
         close(fd);
     }
 
-    fd = open("/flags_rw.txt", O_RDWR | O_CREAT | O_TRUNC);
+    fd = open("/flags_rw.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "open O_RDWR");
     if (fd >= 0) {
         ssize_t w = write(fd, "data", 4);
@@ -1421,8 +1526,11 @@ static void test_flags_enforcement(void) {
 static void test_malloc(void) {
     section("37. malloc / calloc / realloc / free");
 
+    /* implementation-defined; musl returns a unique freeable pointer */
     void* p = malloc(0);
-    check(p == (void*)0, "malloc(0) returns NULL");
+    check(1, "malloc(0) does not crash");
+    free(p);
+    check(1, "free(malloc(0)) does not crash");
 
     p = malloc(64);
     check(p != (void*)0, "malloc(64) non-null");
@@ -1528,17 +1636,24 @@ static void test_string_ops(void) {
     check(labs(-9999999L) == 9999999L, "labs");
 
     char numbuf[32];
-    itoa(12345, numbuf, 10);
-    check(strcmp(numbuf, "12345") == 0, "itoa decimal");
-    itoa(255, numbuf, 16);
-    check(strcmp(numbuf, "ff") == 0, "itoa hex");
-    itoa(-42, numbuf, 10);
-    check(strcmp(numbuf, "-42") == 0, "itoa negative");
+    snprintf(numbuf, sizeof(numbuf), "%d", 12345);
+    check(strcmp(numbuf, "12345") == 0, "snprintf decimal");
+    snprintf(numbuf, sizeof(numbuf), "%x", 255);
+    check(strcmp(numbuf, "ff") == 0, "snprintf hex");
+    snprintf(numbuf, sizeof(numbuf), "%d", -42);
+    check(strcmp(numbuf, "-42") == 0, "snprintf negative");
+    int n = snprintf(numbuf, 4, "%s", "truncated");
+    check(n == 9 && strcmp(numbuf, "tru") == 0, "snprintf truncates, returns full length");
 
     check(atoi("42")    == 42,    "atoi positive");
     check(atoi("-7")    == -7,    "atoi negative");
     check(atoi("0")     == 0,     "atoi zero");
     check(atol("99999") == 99999L, "atol large");
+    check(strtol("0x1f", NULL, 16) == 31, "strtol hex");
+
+    char* dup = strdup("dup me");
+    check(dup != NULL && strcmp(dup, "dup me") == 0, "strdup");
+    free(dup);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1565,16 +1680,17 @@ static void test_bad_pointers(void) {
     check(execve((const char*)0, (char* const*)0, (char* const*)0) < 0,
           "execve NULL path");
 
-    check(fstat(0, (struct stat*)0) < 0,                 "fstat NULL stat");
-    check(fstat(0, (struct stat*)0x8) < 0,               "fstat bad stat");
+    /* raw syscalls where musl would fault or short-circuit in userspace */
+    check(syscall(SYS_fstat, 0, (struct stat*)0) < 0,    "fstat NULL stat");
+    check(syscall(SYS_fstat, 0, (struct stat*)0x8) < 0,  "fstat bad stat");
 
-    check(getcwd((char*)0, 256) < 0,                     "getcwd NULL buf");
-    check(getcwd(cwd, 0) < 0,                            "getcwd size 0");
+    check(syscall(SYS_getcwd, (char*)0, 256) < 0,        "getcwd NULL buf");
+    check(syscall(SYS_getcwd, cwd, 0) < 0,               "getcwd size 0");
 
     check(uname((struct utsname*)0) < 0,                 "uname NULL");
-    check(clock_gettime(0, (struct timespec*)0) < 0,     "clock_gettime NULL");
+    check(clock_gettime(CLOCK_REALTIME, (struct timespec*)0) < 0, "clock_gettime NULL");
 
-    check(mprotect((void*)1, 4096, PROT_READ) < 0,       "mprotect unaligned");
+    check(syscall(SYS_mprotect, (void*)1, 4096, PROT_READ) < 0, "mprotect unaligned");
     check(munmap((void*)1, 4096) < 0,                    "munmap unaligned");
 
     struct iovec bad_iov;
@@ -1594,7 +1710,7 @@ static void test_bad_pointers(void) {
 static void test_concurrent_file_access(void) {
     section("40. concurrent children, same file");
 
-    int fd = open("/concurrent.txt", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/concurrent.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "create file for concurrent test");
     if (fd < 0) return;
 
@@ -1609,20 +1725,20 @@ static void test_concurrent_file_access(void) {
         pids[i] = fork();
         if (pids[i] == 0) {
             int cfd = open("/concurrent.txt", O_RDWR);
-            if (cfd < 0) exit(1);
+            if (cfd < 0) _exit(1);
             lseek(cfd, i * 64, SEEK_SET);
             char buf[64];
             memset(buf, 'A' + i, 64);
             write(cfd, buf, 64);
             close(cfd);
-            exit(0);
+            _exit(0);
         }
     }
 
     int ok = 1;
     for (int i = 0; i < N; i++) {
         int st = 0;
-        waitpid(pids[i], &st);
+        waitpid(pids[i], &st, 0);
         if (WEXITSTATUS(st) != 0) ok = 0;
     }
     check(ok, "all concurrent children exited 0");
@@ -1659,8 +1775,8 @@ static void test_futex_basic(void) {
 
     pid_t child = fork();
     if (child == 0) {
-        long r = futex(fw, FUTEX_WAIT, 0, 0);
-        exit(*fw == 1 ? 0 : 1);
+        futex(fw, FUTEX_WAIT, 0, 0);
+        _exit(*fw == 1 ? 0 : 1);
     }
 
     volatile long s = 0;
@@ -1671,21 +1787,25 @@ static void test_futex_basic(void) {
     check(woken == 1, "FUTEX_WAKE returns 1 (one waiter)");
 
     int st = 0;
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
     check(st == 0, "child woke correctly and saw *fw == 1");
 
+    errno = 0;
     long r = futex(fw, FUTEX_WAIT, 0, 0);
-    check(r == FUTEX_EAGAIN, "FUTEX_WAIT returns EAGAIN when *uaddr != val");
+    check(r == -1 && errno == EAGAIN, "FUTEX_WAIT returns EAGAIN when *uaddr != val");
 
     long w = futex(fw, FUTEX_WAKE, 1, 0);
     check(w == 0, "FUTEX_WAKE with no waiters returns 0");
 
-    check(futex((uint32_t*)0,   FUTEX_WAIT, 0, 0) == FUTEX_EINVAL,
-          "futex(NULL) → EINVAL");
-    check(futex((uint32_t*)0x3, FUTEX_WAIT, 0, 0) == FUTEX_EINVAL,
-          "futex(unaligned) → EINVAL");
-    check(futex((uint32_t*)-1L, FUTEX_WAIT, 0, 0) == FUTEX_EINVAL,
-          "futex(0xfff…) → EINVAL");
+    errno = 0;
+    r = futex((uint32_t*)0, FUTEX_WAIT, 0, 0);
+    check(r == -1 && errno == EINVAL, "futex(NULL) → EINVAL");
+    errno = 0;
+    r = futex((uint32_t*)0x3, FUTEX_WAIT, 0, 0);
+    check(r == -1 && errno == EINVAL, "futex(unaligned) → EINVAL");
+    errno = 0;
+    r = futex((uint32_t*)-1L, FUTEX_WAIT, 0, 0);
+    check(r == -1 && errno == EINVAL, "futex(0xfff…) → EINVAL");
 
     munmap(fw, 4096);
 }
@@ -1714,7 +1834,7 @@ static void test_futex_multi_wake(void) {
         if (pids[i] == 0) {
             futex(fw, FUTEX_WAIT, 0, 0);
             __sync_fetch_and_add(counter, 1);
-            exit(0);
+            _exit(0);
         }
     }
 
@@ -1729,7 +1849,7 @@ static void test_futex_multi_wake(void) {
 
     for (int i = 0; i < N; i++) {
         int st = 0;
-        waitpid(pids[i], &st);
+        waitpid(pids[i], &st, 0);
     }
     check((int)*counter == N, "all 4 children incremented counter");
 
@@ -1751,13 +1871,14 @@ static void test_futex_eagain_race(void) {
 
     *fw = 42;
 
+    errno = 0;
     long r = futex(fw, FUTEX_WAIT, 0, 0);
-    check(r == FUTEX_EAGAIN, "EAGAIN when val doesn't match on entry");
+    check(r == -1 && errno == EAGAIN, "EAGAIN when val doesn't match on entry");
 
     pid_t child = fork();
     if (child == 0) {
         long rc = futex(fw, FUTEX_WAIT, 42, 0);
-        exit(rc == 0 ? 0 : 1);
+        _exit(rc == 0 ? 0 : 1);
     }
 
     volatile long sp = 0;
@@ -1767,363 +1888,437 @@ static void test_futex_eagain_race(void) {
     futex(fw, FUTEX_WAKE, 1, 0);
 
     int st = 0;
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
     check(st == 0, "child correctly waited on val==42 and was woken");
 
     munmap(fw, 4096);
 }
 
 /* ------------------------------------------------------------------ */
-/*  44. clone: basic thread creation, gettid, getpid                   */
+/*  44. pthread: basic thread creation, gettid vs getpid               */
 /* ------------------------------------------------------------------ */
 
-static volatile int g_tid_child = 0;
-static volatile int g_tid_parent_view = 0;
+struct tid_info {
+    pid_t tid;
+    pid_t pid;
+};
 
-static void thread_record_tid(void* arg) {
-    int* out = (int*)arg;
-    *out = (int)gettid();
+static void* thread_record_tid(void* arg) {
+    struct tid_info* out = (struct tid_info*)arg;
+    out->tid = gettid();
+    out->pid = getpid();
     sched_yield();
+    return (void*)0x1234;
 }
 
 static void test_clone_basic(void) {
-    section("44. clone — basic thread, gettid vs getpid");
+    section("44. pthread — basic thread, gettid vs getpid");
 
-    uint32_t* jw = (uint32_t*)mmap((void*)0, 4096,
-                                    PROT_READ | PROT_WRITE,
-                                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    check(jw != MAP_FAILED, "mmap join word");
-    if (jw == MAP_FAILED) return;
-    *jw = 1;
+    struct tid_info info = { 0, 0 };
+    pthread_t t;
+    int r = pthread_create(&t, NULL, thread_record_tid, &info);
+    check(r == 0, "pthread_create succeeds");
+    if (r != 0) return;
 
-    uint32_t* tid_out = (uint32_t*)(jw + 1);
-    *tid_out = 0;
+    void* ret = NULL;
+    r = pthread_join(t, &ret);
+    check(r == 0, "pthread_join succeeds");
+    check(ret == (void*)0x1234, "pthread_join returns thread's return value");
 
-    thread_t t;
-    int r = thread_create(&t, thread_record_tid, (void*)tid_out);
-    check(r == 0, "thread_create succeeds");
-    if (r != 0) { munmap(jw, 4096); return; }
-
-    thread_join(&t);
-
-    check((int)*tid_out != 0,          "child TID was recorded");
-    check((int)*tid_out != (int)gettid(), "child TID != parent TID");
-
-    check(getpid() == gettid(),
-          "in main thread, getpid() == gettid()");
-
-    check(t.tid == (int)*tid_out, "parent-seen TID matches child-seen TID");
-
-    munmap(jw, 4096);
+    check(info.tid != 0,         "child TID was recorded");
+    check(info.tid != gettid(),  "child TID != parent TID");
+    check(info.pid == getpid(),  "thread getpid() == parent getpid() (CLONE_THREAD)");
+    check(getpid() == gettid(),  "in main thread, getpid() == gettid()");
 }
 
 /* ------------------------------------------------------------------ */
-/*  45. clone: thread sees shared address space                         */
+/*  45. pthread: thread sees shared address space                      */
 /* ------------------------------------------------------------------ */
 
 static volatile uint32_t g_shared_var = 0;
 
-static void thread_write_shared(void* arg) {
+static void* thread_write_shared(void* arg) {
     (void)arg;
     g_shared_var = 0xDEADBEEF;
+    return NULL;
 }
 
 static void test_clone_shared_memory(void) {
-    section("45. clone — shared address space (CLONE_VM)");
+    section("45. pthread — shared address space (CLONE_VM)");
 
     g_shared_var = 0;
 
-    thread_t t;
-    check(thread_create(&t, thread_write_shared, NULL) == 0,
-          "thread_create");
-    thread_join(&t);
+    pthread_t t;
+    int r = pthread_create(&t, NULL, thread_write_shared, NULL);
+    check(r == 0, "pthread_create");
+    if (r == 0) pthread_join(t, NULL);
 
     check(g_shared_var == 0xDEADBEEF,
           "parent sees thread's write to global variable");
 }
 
 /* ------------------------------------------------------------------ */
-/*  46. clone: shared fd table (CLONE_FILES)                            */
+/*  46. pthread: shared fd table (CLONE_FILES)                         */
 /* ------------------------------------------------------------------ */
 
 static int   g_fd_shared  = -1;
 static char  g_fd_buf[16] = {0};
 
-static void thread_read_fd(void* arg) {
-    int n = (int)read(g_fd_shared, g_fd_buf, 5);
-    (void)n;
+static void* thread_read_fd(void* arg) {
+    (void)arg;
+    ssize_t n = read(g_fd_shared, g_fd_buf, 5);
+    return (void*)(intptr_t)n;
 }
 
 static void test_clone_shared_fds(void) {
-    section("46. clone — shared fd table (CLONE_FILES)");
+    section("46. pthread — shared fd table (CLONE_FILES)");
 
     int fd = open("/readme.txt", O_RDONLY);
     check(fd >= 0, "open file for fd-sharing test");
     if (fd < 0) return;
     g_fd_shared = fd;
+    memset(g_fd_buf, 0, sizeof(g_fd_buf));
 
-    thread_t t;
-    check(thread_create(&t, thread_read_fd, NULL) == 0,
-          "thread_create for fd test");
-    thread_join(&t);
+    pthread_t t;
+    void* ret = NULL;
+    int r = pthread_create(&t, NULL, thread_read_fd, NULL);
+    check(r == 0, "pthread_create for fd test");
+    if (r == 0) pthread_join(t, &ret);
 
-    check(g_fd_buf[0] != 0, "thread successfully read from parent's fd");
+    check((intptr_t)ret == 5 && g_fd_buf[0] != 0,
+          "thread successfully read from parent's fd");
 
     close(fd);
     g_fd_shared = -1;
 }
 
-static mutex_t  g_mutex       = MUTEX_INIT;
-static uint32_t g_mutex_count = 0;
-static uint32_t g_mutex_races = 0;
+/* ------------------------------------------------------------------ */
+/*  47. pthread mutex: lock/unlock, no data races                      */
+/* ------------------------------------------------------------------ */
 
-static void thread_mutex_increment(void* arg) {
+static pthread_mutex_t g_mutex       = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t        g_mutex_count = 0;
+
+static void* thread_mutex_increment(void* arg) {
     int iters = *(int*)arg;
     for (int i = 0; i < iters; i++) {
-        mutex_lock(&g_mutex);
+        pthread_mutex_lock(&g_mutex);
         uint32_t v = g_mutex_count;
         sched_yield();
         g_mutex_count = v + 1;
-        mutex_unlock(&g_mutex);
+        pthread_mutex_unlock(&g_mutex);
     }
+    return NULL;
 }
 
 static void test_mutex_basic(void) {
-    section("47. mutex — lock/unlock, no data races");
+    section("47. pthread mutex — lock/unlock, no data races");
 
     g_mutex_count = 0;
-    g_mutex_races = 0;
     int iters = 200;
 
-    thread_t threads[4];
+    pthread_t threads[4];
+    int created = 0;
     for (int i = 0; i < 4; i++) {
-        check(thread_create(&threads[i], thread_mutex_increment, &iters) == 0,
-              "create mutex-test thread");
+        int r = pthread_create(&threads[i], NULL, thread_mutex_increment, &iters);
+        check(r == 0, "create mutex-test thread");
+        if (r == 0) created++;
     }
-    for (int i = 0; i < 4; i++) thread_join(&threads[i]);
+    for (int i = 0; i < created; i++) pthread_join(threads[i], NULL);
 
     check((int)g_mutex_count == 4 * iters,
           "mutex: final count == 4 * iters (no lost updates)");
+
+    check(pthread_mutex_trylock(&g_mutex) == 0, "trylock on free mutex succeeds");
+    check(pthread_mutex_trylock(&g_mutex) == EBUSY, "trylock on held mutex returns EBUSY");
+    pthread_mutex_unlock(&g_mutex);
 }
 
 /* ------------------------------------------------------------------ */
-/*  48. mutex: contention stress — many threads, many iterations        */
+/*  48. pthread mutex: contention stress                               */
 /* ------------------------------------------------------------------ */
 
-static mutex_t  g_stress_mutex = MUTEX_INIT;
-static uint32_t g_stress_count = 0;
+static pthread_mutex_t g_stress_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t        g_stress_count = 0;
 
-static void thread_stress_lock(void* arg) {
+static void* thread_stress_lock(void* arg) {
     int n = *(int*)arg;
     for (int i = 0; i < n; i++) {
-        mutex_lock(&g_stress_mutex);
+        pthread_mutex_lock(&g_stress_mutex);
         g_stress_count++;
-        mutex_unlock(&g_stress_mutex);
+        pthread_mutex_unlock(&g_stress_mutex);
     }
+    return NULL;
 }
 
 static void test_mutex_stress(void) {
-    section("48. mutex — contention stress");
+    section("48. pthread mutex — contention stress");
 
     g_stress_count = 0;
     int iters = 500;
     const int NT = 4;
-    thread_t tt[4];
+    pthread_t tt[4];
+    int created = 0;
 
-    for (int i = 0; i < NT; i++)
-        check(thread_create(&tt[i], thread_stress_lock, &iters) == 0,
-              "create stress thread");
-    for (int i = 0; i < NT; i++)
-        thread_join(&tt[i]);
+    for (int i = 0; i < NT; i++) {
+        int r = pthread_create(&tt[i], NULL, thread_stress_lock, &iters);
+        check(r == 0, "create stress thread");
+        if (r == 0) created++;
+    }
+    for (int i = 0; i < created; i++)
+        pthread_join(tt[i], NULL);
 
     check((int)g_stress_count == NT * iters,
           "stress: count == NT * iters");
 }
 
+/* ------------------------------------------------------------------ */
+/*  49. POSIX semaphore: producer / consumer                           */
+/* ------------------------------------------------------------------ */
+
 #define PIPE_LEN 16
 
-static sem_t    g_empty;
-static sem_t    g_full;
-static mutex_t  g_pipe_mutex = MUTEX_INIT;
-static int      g_pipe[PIPE_LEN];
-static int      g_pipe_head = 0;
-static int      g_pipe_tail = 0;
-static int      g_pipe_total_consumed = 0;
+static sem_t           g_empty;
+static sem_t           g_full;
+static pthread_mutex_t g_pipe_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int             g_pipe[PIPE_LEN];
+static int             g_pipe_head = 0;
+static int             g_pipe_tail = 0;
+static int             g_pipe_total_consumed = 0;
+static int             g_pipe_order_ok = 1;
 
 #define PROD_ITEMS 64
 
-static void thread_producer(void* arg) {
+static void* thread_producer(void* arg) {
+    (void)arg;
     for (int i = 0; i < PROD_ITEMS; i++) {
         sem_wait(&g_empty);
-        mutex_lock(&g_pipe_mutex);
+        pthread_mutex_lock(&g_pipe_mutex);
         g_pipe[g_pipe_tail % PIPE_LEN] = i;
         g_pipe_tail++;
-        mutex_unlock(&g_pipe_mutex);
+        pthread_mutex_unlock(&g_pipe_mutex);
         sem_post(&g_full);
     }
+    return NULL;
 }
 
-static void thread_consumer(void* arg) {
+static void* thread_consumer(void* arg) {
+    (void)arg;
     for (int i = 0; i < PROD_ITEMS; i++) {
         sem_wait(&g_full);
-        mutex_lock(&g_pipe_mutex);
+        pthread_mutex_lock(&g_pipe_mutex);
         int v = g_pipe[g_pipe_head % PIPE_LEN];
+        if (v != i) g_pipe_order_ok = 0;
         g_pipe_head++;
         g_pipe_total_consumed++;
-        mutex_unlock(&g_pipe_mutex);
+        pthread_mutex_unlock(&g_pipe_mutex);
         sem_post(&g_empty);
     }
+    return NULL;
 }
 
 static void test_semaphore_producer_consumer(void) {
-    section("49. semaphore — producer / consumer pipeline");
+    section("49. sem_t — producer / consumer pipeline");
 
-    sem_init(&g_empty, PIPE_LEN);
-    sem_init(&g_full,  0);
+    check(sem_init(&g_empty, 0, PIPE_LEN) == 0, "sem_init empty");
+    check(sem_init(&g_full,  0, 0) == 0,        "sem_init full");
     g_pipe_head = g_pipe_tail = g_pipe_total_consumed = 0;
+    g_pipe_order_ok = 1;
 
-    thread_t prod, cons;
-    check(thread_create(&prod, thread_producer, NULL) == 0, "create producer");
-    check(thread_create(&cons, thread_consumer, NULL) == 0, "create consumer");
-    thread_join(&prod);
-    thread_join(&cons);
+    pthread_t prod, cons;
+    int rp = pthread_create(&prod, NULL, thread_producer, NULL);
+    int rc = pthread_create(&cons, NULL, thread_consumer, NULL);
+    check(rp == 0, "create producer");
+    check(rc == 0, "create consumer");
+    if (rp == 0) pthread_join(prod, NULL);
+    if (rc == 0) pthread_join(cons, NULL);
 
     check(g_pipe_total_consumed == PROD_ITEMS,
           "consumer received all produced items");
+    check(g_pipe_order_ok, "items consumed in FIFO order");
     check(g_pipe_head == g_pipe_tail,
           "pipe is empty at end");
+
+    int v = -1;
+    sem_getvalue(&g_empty, &v);
+    check(v == PIPE_LEN, "empty-slot semaphore back to PIPE_LEN");
+    check(sem_trywait(&g_full) == -1 && errno == EAGAIN,
+          "sem_trywait on zero semaphore fails with EAGAIN");
+
+    sem_destroy(&g_empty);
+    sem_destroy(&g_full);
 }
 
-static sem_t    g_mc_empty;
-static sem_t    g_mc_full;
-static mutex_t  g_mc_mutex = MUTEX_INIT;
-static int      g_mc_produced = 0;
-static int      g_mc_consumed = 0;
+/* ------------------------------------------------------------------ */
+/*  50. POSIX semaphore: multi-producer multi-consumer                 */
+/* ------------------------------------------------------------------ */
+
+static sem_t           g_mc_empty;
+static sem_t           g_mc_full;
+static pthread_mutex_t g_mc_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int             g_mc_produced = 0;
+static int             g_mc_consumed = 0;
 #define MC_ITEMS 50
 #define MC_PRODS 2
 #define MC_CONS  2
 
-static void thread_mc_producer(void* arg) {
+static void* thread_mc_producer(void* arg) {
+    (void)arg;
     for (int i = 0; i < MC_ITEMS; i++) {
         sem_wait(&g_mc_empty);
-        mutex_lock(&g_mc_mutex);
+        pthread_mutex_lock(&g_mc_mutex);
         g_mc_produced++;
-        mutex_unlock(&g_mc_mutex);
+        pthread_mutex_unlock(&g_mc_mutex);
         sem_post(&g_mc_full);
     }
+    return NULL;
 }
 
-static void thread_mc_consumer(void* arg) {
+static void* thread_mc_consumer(void* arg) {
+    (void)arg;
     for (int i = 0; i < MC_ITEMS; i++) {
         sem_wait(&g_mc_full);
-        mutex_lock(&g_mc_mutex);
+        pthread_mutex_lock(&g_mc_mutex);
         g_mc_consumed++;
-        mutex_unlock(&g_mc_mutex);
+        pthread_mutex_unlock(&g_mc_mutex);
         sem_post(&g_mc_empty);
     }
+    return NULL;
 }
 
 static void test_semaphore_multi(void) {
-    section("50. semaphore — multi-producer multi-consumer");
+    section("50. sem_t — multi-producer multi-consumer");
 
-    sem_init(&g_mc_empty, PIPE_LEN);
-    sem_init(&g_mc_full,  0);
+    sem_init(&g_mc_empty, 0, PIPE_LEN);
+    sem_init(&g_mc_full,  0, 0);
     g_mc_produced = g_mc_consumed = 0;
 
-    thread_t prods[MC_PRODS], cons[MC_CONS];
-    for (int i = 0; i < MC_PRODS; i++)
-        check(thread_create(&prods[i], thread_mc_producer, NULL) == 0,
-              "create mc producer");
-    for (int i = 0; i < MC_CONS; i++)
-        check(thread_create(&cons[i],  thread_mc_consumer, NULL) == 0,
-              "create mc consumer");
-    for (int i = 0; i < MC_PRODS; i++) thread_join(&prods[i]);
-    for (int i = 0; i < MC_CONS;  i++) thread_join(&cons[i]);
+    pthread_t prods[MC_PRODS], cons[MC_CONS];
+    int okp[MC_PRODS], okc[MC_CONS];
+    for (int i = 0; i < MC_PRODS; i++) {
+        okp[i] = pthread_create(&prods[i], NULL, thread_mc_producer, NULL) == 0;
+        check(okp[i], "create mc producer");
+    }
+    for (int i = 0; i < MC_CONS; i++) {
+        okc[i] = pthread_create(&cons[i], NULL, thread_mc_consumer, NULL) == 0;
+        check(okc[i], "create mc consumer");
+    }
+    for (int i = 0; i < MC_PRODS; i++) if (okp[i]) pthread_join(prods[i], NULL);
+    for (int i = 0; i < MC_CONS;  i++) if (okc[i]) pthread_join(cons[i], NULL);
 
     check(g_mc_produced == MC_PRODS * MC_ITEMS, "total produced correct");
     check(g_mc_consumed == MC_CONS  * MC_ITEMS, "total consumed correct");
     check(g_mc_produced == g_mc_consumed,       "produced == consumed");
+
+    sem_destroy(&g_mc_empty);
+    sem_destroy(&g_mc_full);
 }
 
-static volatile uint32_t g_tl_shared = 0;
+/* ------------------------------------------------------------------ */
+/*  51. pthread: stack isolation + thread-local storage                */
+/* ------------------------------------------------------------------ */
 
-static void thread_tl_write(void* arg) {
+static volatile uint32_t g_tl_shared = 0;
+static __thread int      t_tls_var   = 7;
+static volatile int      g_tls_seen_in_thread = -1;
+
+static void* thread_tl_write(void* arg) {
+    (void)arg;
     volatile uint32_t local = 0xCAFEBABE;
     g_tl_shared = 0xBEEFCAFE;
-    (void)local;
+    g_tls_seen_in_thread = t_tls_var;   /* fresh copy: initial value */
+    t_tls_var = 1000;
     sched_yield();
     if (local != 0xCAFEBABE) {
         g_tl_shared = 0;
     }
+    return NULL;
 }
 
 static void test_clone_thread_local(void) {
-    section("51. clone — stack isolation");
+    section("51. pthread — stack isolation + TLS");
 
     g_tl_shared = 0;
+    t_tls_var = 42;
 
-    thread_t t;
-    check(thread_create(&t, thread_tl_write, NULL) == 0, "thread_create");
-    thread_join(&t);
+    pthread_t t;
+    int r = pthread_create(&t, NULL, thread_tl_write, NULL);
+    check(r == 0, "pthread_create");
+    if (r == 0) pthread_join(t, NULL);
 
     check(g_tl_shared == 0xBEEFCAFE,
           "parent sees thread's write to shared global");
+    check(g_tls_seen_in_thread == 7, "thread sees its own __thread copy (initial value)");
+    check(t_tls_var == 42, "thread's __thread write not visible in main thread");
 }
+
+/* ------------------------------------------------------------------ */
+/*  52. pthread_barrier: N-thread barrier                              */
+/* ------------------------------------------------------------------ */
 
 #define BARRIER_N 4
 
-static uint32_t* g_barrier_fw  = (uint32_t*)0;
-static uint32_t  g_barrier_cnt = 0;
-static mutex_t   g_barrier_mutex = MUTEX_INIT;
-static uint32_t  g_barrier_phase = 0;
+static pthread_barrier_t g_barrier;
+static pthread_mutex_t   g_barrier_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t          g_barrier_cnt    = 0;
+static uint32_t          g_barrier_serial = 0;
+static volatile int      g_barrier_broken = 0;
 
-static void thread_barrier(void* arg) {
+static void* thread_barrier(void* arg) {
     int rounds = *(int*)arg;
     for (int r = 0; r < rounds; r++) {
-        mutex_lock(&g_barrier_mutex);
+        pthread_mutex_lock(&g_barrier_mutex);
         g_barrier_cnt++;
-        uint32_t phase = g_barrier_phase;
-        int last = (g_barrier_cnt % BARRIER_N == 0);
-        if (last) {
-            g_barrier_phase++;
-            mutex_unlock(&g_barrier_mutex);
-            futex(g_barrier_fw, FUTEX_WAKE, ~0, 0);
-        } else {
-            mutex_unlock(&g_barrier_mutex);
-            /* Wait for phase to advance.                              */
-            while (g_barrier_phase == phase)
-                futex(g_barrier_fw, FUTEX_WAIT, phase, 0);
+        pthread_mutex_unlock(&g_barrier_mutex);
+
+        int rc = pthread_barrier_wait(&g_barrier);
+        if (rc == PTHREAD_BARRIER_SERIAL_THREAD) {
+            pthread_mutex_lock(&g_barrier_mutex);
+            g_barrier_serial++;
+            /* everyone must have arrived for this round */
+            if (g_barrier_cnt < (uint32_t)(BARRIER_N * (r + 1))) g_barrier_broken = 1;
+            pthread_mutex_unlock(&g_barrier_mutex);
+        } else if (rc != 0) {
+            g_barrier_broken = 1;
         }
+
+        /* second barrier so the serial thread's check runs before the
+           next round's increments */
+        pthread_barrier_wait(&g_barrier);
     }
+    return NULL;
 }
 
 static void test_clone_futex_barrier(void) {
-    section("52. clone + futex — N-thread barrier");
+    section("52. pthread_barrier — N-thread barrier");
 
-    g_barrier_fw = (uint32_t*)mmap((void*)0, 4096,
-                                    PROT_READ | PROT_WRITE,
-                                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    check(g_barrier_fw != MAP_FAILED, "mmap barrier futex word");
-    if (g_barrier_fw == MAP_FAILED) return;
+    g_barrier_cnt = 0;
+    g_barrier_serial = 0;
+    g_barrier_broken = 0;
 
-    *g_barrier_fw = 0;
-    g_barrier_cnt  = 0;
-    g_barrier_phase = 0;
+    int r = pthread_barrier_init(&g_barrier, NULL, BARRIER_N);
+    check(r == 0, "pthread_barrier_init");
+    if (r != 0) return;
 
     int rounds = 3;
-    thread_t threads[BARRIER_N];
-    for (int i = 0; i < BARRIER_N; i++)
-        check(thread_create(&threads[i], thread_barrier, &rounds) == 0,
-              "create barrier thread");
-    for (int i = 0; i < BARRIER_N; i++)
-        thread_join(&threads[i]);
+    pthread_t threads[BARRIER_N];
+    int created = 0;
+    for (int i = 0; i < BARRIER_N; i++) {
+        r = pthread_create(&threads[i], NULL, thread_barrier, &rounds);
+        check(r == 0, "create barrier thread");
+        if (r == 0) created++;
+    }
+    for (int i = 0; i < created; i++)
+        pthread_join(threads[i], NULL);
 
-    check((int)g_barrier_phase == rounds,
-          "barrier completed all rounds");
-    check((int)g_barrier_cnt   == BARRIER_N * rounds,
+    check(created == BARRIER_N, "all barrier threads created");
+    check((int)g_barrier_serial == rounds,
+          "exactly one SERIAL_THREAD per round");
+    check((int)g_barrier_cnt == BARRIER_N * rounds,
           "all threads participated in every round");
+    check(!g_barrier_broken, "no thread passed the barrier early");
 
-    munmap(g_barrier_fw, 4096);
+    pthread_barrier_destroy(&g_barrier);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2212,10 +2407,10 @@ static void test_getppid(void) {
     pid_t child = fork();
     if (child == 0) {
         pid_t child_ppid = getppid();
-        exit(child_ppid == parent ? 0 : 1);
+        _exit(child_ppid == parent ? 0 : 1);
     }
     int st = 0;
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
     check(WEXITSTATUS(st) == 0, "child getppid == parent getpid");
 
     check(getppid() != getpid(), "ppid != pid");
@@ -2235,10 +2430,15 @@ static void test_gettimeofday(void) {
     check(tv.tv_usec >= 0 && tv.tv_usec < 1000000, "tv_usec in [0, 1e6)");
     printf("    gettimeofday: sec=%ld usec=%ld\n", (long)tv.tv_sec, (long)tv.tv_usec);
 
-    r = gettimeofday((struct timeval*)0, (void*)0);
+    /* musl gettimeofday() is clock_gettime() + userspace copy, so the
+       kernel's own gettimeofday is exercised through the raw syscall */
+    r = (int)syscall(SYS_gettimeofday, &tv, (void*)0);
+    check(r == 0, "raw SYS_gettimeofday returns 0");
+
+    r = (int)syscall(SYS_gettimeofday, (struct timeval*)0, (void*)0);
     check(r == 0, "gettimeofday NULL tv returns 0");
 
-    r = gettimeofday((struct timeval*)0x8, (void*)0);
+    r = (int)syscall(SYS_gettimeofday, (struct timeval*)0x8, (void*)0);
     check(r < 0, "gettimeofday bad ptr fails");
 
     struct timeval tv2;
@@ -2286,17 +2486,17 @@ static void test_getrusage(void) {
 static void test_umask(void) {
     section("58. umask");
 
-    uint32_t old = umask(022);
+    mode_t old = umask(022);
     check(old <= 0777u, "umask returns valid old mask");
 
-    uint32_t cur = umask(022);
+    mode_t cur = umask(022);
     check(cur == 022, "umask(022) round-trip");
 
-    uint32_t prev = umask(077);
+    mode_t prev = umask(077);
     check(prev == 022, "umask previous value correct after change");
 
     umask(old);
-    uint32_t restored = umask(old);
+    mode_t restored = umask(old);
     check(restored == old, "umask restored to original");
 }
 
@@ -2388,7 +2588,12 @@ static void test_dup_dup2(void) {
         close(fd3);
     }
 
-    check(dup2(fd, fd) < 0, "dup2 oldfd==newfd fails");
+    /* POSIX: dup2(fd, fd) is a no-op returning fd (musl checks this in
+       userspace); the kernel-side rule is dup3(fd, fd) -> EINVAL */
+    check(dup2(fd, fd) == fd, "dup2 oldfd==newfd returns fd");
+    check(dup2(999, 999) < 0, "dup2(bad, bad) fails");
+    long r3 = syscall(SYS_dup3, fd, fd, 0);
+    check(r3 < 0, "dup3 oldfd==newfd fails (raw)");
 
     close(fd);
 }
@@ -2400,7 +2605,7 @@ static void test_dup_dup2(void) {
 static void test_pread_pwrite(void) {
     section("61. pread / pwrite");
 
-    int fd = open("/preadwrite_test.txt", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/preadwrite_test.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "create file for pread/pwrite test");
     if (fd < 0) return;
 
@@ -2457,7 +2662,7 @@ static void test_pread_pwrite(void) {
 static void test_ftruncate(void) {
     section("62. ftruncate");
 
-    int fd = open("/trunc_test.txt", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/trunc_test.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "create file for ftruncate test");
     if (fd < 0) return;
 
@@ -2527,8 +2732,9 @@ static void test_readlink(void) {
     r = readlink("/proc/self/exe", (char*)0, 10);
     check(r < 0, "readlink NULL buf fails");
 
-    r = readlink("/proc/self/exe", buf, 0);
-    check(r < 0, "readlink bufsize=0 fails");
+    /* musl readlink substitutes a 1-byte dummy buffer for bufsize 0 */
+    r = (ssize_t)syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", buf, 0);
+    check(r < 0, "readlink bufsize=0 fails (raw)");
 }
 
 /* ------------------------------------------------------------------ */
@@ -2555,23 +2761,30 @@ static void test_newfstatat(void) {
     r = stat("/no_such_file_xyz.txt", &st_bad);
     check(r < 0, "stat nonexistent fails");
 
-    r = newfstatat(AT_FDCWD, "readme.txt", &st, 0);
-    check(r == 0 || r < 0, "newfstatat AT_FDCWD does not crash");
+    r = fstatat(AT_FDCWD, "readme.txt", &st, 0);
+    check(r == 0 || r < 0, "fstatat AT_FDCWD does not crash");
 
     int fd = open("/readme.txt", O_RDONLY);
     check(fd >= 0, "open for AT_EMPTY_PATH test");
     if (fd >= 0) {
         struct stat st2;
-        r = newfstatat(fd, "", &st2, AT_EMPTY_PATH);
-        check(r == 0, "newfstatat AT_EMPTY_PATH on fd returns 0");
+        r = fstatat(fd, "", &st2, AT_EMPTY_PATH);
+        check(r == 0, "fstatat AT_EMPTY_PATH on fd returns 0");
         check(st2.st_ino == readme_ino, "AT_EMPTY_PATH ino matches readme.txt ino");
+
+        /* musl only takes the SYS_fstat shortcut for exactly
+           flag==AT_EMPTY_PATH; the raw newfstatat path is tested here */
+        struct stat st3;
+        r = (int)syscall(SYS_newfstatat, fd, "", &st3, AT_EMPTY_PATH);
+        check(r == 0 && st3.st_ino == readme_ino, "raw newfstatat AT_EMPTY_PATH");
         close(fd);
     }
 
-    r = stat("/readme.txt", (struct stat*)0);
+    /* musl stat copies through a local kstat -> raw syscall for bad ptrs */
+    r = (int)syscall(SYS_newfstatat, AT_FDCWD, "/readme.txt", (struct stat*)0, 0);
     check(r < 0, "stat NULL statbuf fails");
 
-    r = stat("/readme.txt", (struct stat*)0x10);
+    r = (int)syscall(SYS_newfstatat, AT_FDCWD, "/readme.txt", (struct stat*)0x10, 0);
     check(r < 0, "stat bad statbuf fails");
 
     r = stat((const char*)0, &st);
@@ -2590,14 +2803,14 @@ static void test_getdents64(void) {
     if (fd < 0) return;
 
     char buf[2048];
-    ssize_t r = getdents64(fd, (struct linux_dirent64*)buf, sizeof(buf));
+    ssize_t r = getdents(fd, (struct dirent*)buf, sizeof(buf));
     check(r > 0, "getdents64 / returns > 0 bytes");
 
     int count = 0;
     int found_readme = 0;
     ssize_t pos = 0;
     while (pos < r) {
-        struct linux_dirent64* d = (struct linux_dirent64*)(buf + pos);
+        struct dirent* d = (struct dirent*)(buf + pos);
         if (d->d_reclen == 0) break;
         if (strcmp(d->d_name, "readme.txt") == 0) found_readme = 1;
         count++;
@@ -2607,11 +2820,11 @@ static void test_getdents64(void) {
     check(found_readme, "getdents64 found readme.txt in /");
     printf("    root dir entries: %d\n", count);
 
-    r = getdents64(fd, (struct linux_dirent64*)buf, sizeof(buf));
+    r = getdents(fd, (struct dirent*)buf, sizeof(buf));
     check(r >= 0, "second getdents64 call succeeds (0 = EOF ok)");
 
     lseek(fd, 0, SEEK_SET);
-    r = getdents64(fd, (struct linux_dirent64*)buf, sizeof(buf));
+    r = getdents(fd, (struct dirent*)buf, sizeof(buf));
     check(r > 0, "getdents64 after lseek(0) works again");
 
     close(fd);
@@ -2619,37 +2832,37 @@ static void test_getdents64(void) {
     fd = open("/", O_RDONLY);
     if (fd >= 0) {
         char tiny[4];
-        r = getdents64(fd, (struct linux_dirent64*)tiny, sizeof(tiny));
+        r = getdents(fd, (struct dirent*)tiny, sizeof(tiny));
         check(r < 0, "getdents64 buffer too small fails");
         close(fd);
     }
 
-    r = getdents64(-1, (struct linux_dirent64*)buf, sizeof(buf));
+    r = getdents(-1, (struct dirent*)buf, sizeof(buf));
     check(r < 0, "getdents64 bad fd fails");
 
     fd = open("/", O_RDONLY);
     if (fd >= 0) {
-        r = getdents64(fd, (struct linux_dirent64*)0, sizeof(buf));
+        r = getdents(fd, (struct dirent*)0, sizeof(buf));
         check(r < 0, "getdents64 NULL buf fails");
         close(fd);
     }
 
     mkdir("/dents_test", 0755);
-    int f1 = open("/dents_test/aaa.txt", O_RDWR | O_CREAT | O_TRUNC);
-    int f2 = open("/dents_test/bbb.txt", O_RDWR | O_CREAT | O_TRUNC);
+    int f1 = open("/dents_test/aaa.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int f2 = open("/dents_test/bbb.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (f1 >= 0) close(f1);
     if (f2 >= 0) close(f2);
 
     fd = open("/dents_test", O_RDONLY);
     check(fd >= 0, "open /dents_test");
     if (fd >= 0) {
-        r = getdents64(fd, (struct linux_dirent64*)buf, sizeof(buf));
+        r = getdents(fd, (struct dirent*)buf, sizeof(buf));
         check(r > 0, "getdents64 on new dir returns > 0");
 
         int found_a = 0, found_b = 0;
         pos = 0;
         while (pos < r) {
-            struct linux_dirent64* d = (struct linux_dirent64*)(buf + pos);
+            struct dirent* d = (struct dirent*)(buf + pos);
             if (d->d_reclen == 0) break;
             if (strcmp(d->d_name, "aaa.txt") == 0) found_a = 1;
             if (strcmp(d->d_name, "bbb.txt") == 0) found_b = 1;
@@ -2658,6 +2871,27 @@ static void test_getdents64(void) {
         check(found_a, "getdents64 found aaa.txt");
         check(found_b, "getdents64 found bbb.txt");
         close(fd);
+    }
+
+    /* the same directory through musl opendir/readdir */
+    DIR* dir = opendir("/dents_test");
+    check(dir != NULL, "opendir /dents_test");
+    if (dir) {
+        int seen_a = 0, seen_b = 0, seen_dot = 0, entries = 0;
+        struct dirent* de;
+        while ((de = readdir(dir)) != NULL) {
+            entries++;
+            if (strcmp(de->d_name, "aaa.txt") == 0) seen_a = 1;
+            if (strcmp(de->d_name, "bbb.txt") == 0) seen_b = 1;
+            if (strcmp(de->d_name, ".") == 0) seen_dot = 1;
+        }
+        check(seen_a && seen_b, "readdir finds aaa.txt and bbb.txt");
+        check(seen_dot, "readdir returns .");
+        check(entries == 4, "readdir returns 4 entries (., .., aaa, bbb)");
+
+        rewinddir(dir);
+        check(readdir(dir) != NULL, "readdir works after rewinddir");
+        check(closedir(dir) == 0, "closedir");
     }
 
     unlink("/dents_test/aaa.txt");
@@ -2689,6 +2923,18 @@ static void sig_noop(int sig) {
     (void)sig;
 }
 
+static void set_action(struct sigaction* sa, void (*handler)(int)) {
+    memset(sa, 0, sizeof(*sa));
+    sa->sa_handler = handler;
+    sigemptyset(&sa->sa_mask);
+}
+
+static int sigset_is_empty(const sigset_t* s) {
+    for (int sig = 1; sig < 65; sig++)
+        if (sigismember(s, sig) == 1) return 0;
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /*  66. kill(self) + sigaction — basic delivery                       */
 /* ------------------------------------------------------------------ */
@@ -2700,10 +2946,9 @@ static void test_signal_basic(void) {
     g_sig_number    = 0;
     g_handler_calls = 0;
 
-    int r = signal(SIGUSR1, sig_record);
-    check(r == 0, "signal(SIGUSR1, handler) succeeds");
+    check(signal(SIGUSR1, sig_record) != SIG_ERR, "signal(SIGUSR1, handler) succeeds");
 
-    r = kill(getpid(), SIGUSR1);
+    int r = kill(getpid(), SIGUSR1);
     check(r == 0, "kill(self, SIGUSR1) returns 0");
 
     check(g_sig_received  == 1,       "handler called exactly once");
@@ -2737,16 +2982,14 @@ static void test_signal_ign(void) {
 static void test_sigaction_oldact(void) {
     section("68. sigaction — oldact returns previous handler");
 
-    struct sigaction_t first  = { (uint64_t)sig_record, SA_RESTORER,
-                                  (uint64_t)__sigreturn_trampoline, 0 };
-    struct sigaction_t second = { (uint64_t)sig_noop,   SA_RESTORER,
-                                  (uint64_t)__sigreturn_trampoline, 0 };
-    struct sigaction_t old;
+    struct sigaction first, second, old;
+    set_action(&first,  sig_record);
+    set_action(&second, sig_noop);
 
-    sigaction(SIGUSR1, &first,  (struct sigaction_t*)0);
+    sigaction(SIGUSR1, &first,  NULL);
     sigaction(SIGUSR1, &second, &old);
 
-    check((sighandler_t)old.sa_handler == sig_record,
+    check(old.sa_handler == sig_record,
           "oldact.sa_handler == first handler");
 
     signal(SIGUSR1, SIG_DFL);
@@ -2759,13 +3002,13 @@ static void test_sigaction_oldact(void) {
 static void test_sigaction_unblockable(void) {
     section("69. sigaction(SIGKILL/SIGSTOP) returns error");
 
-    struct sigaction_t act = { (uint64_t)sig_noop, SA_RESTORER,
-                               (uint64_t)__sigreturn_trampoline, 0 };
+    struct sigaction act;
+    set_action(&act, sig_noop);
 
-    int r1 = sigaction(SIGKILL, &act, (struct sigaction_t*)0);
+    int r1 = sigaction(SIGKILL, &act, NULL);
     check(r1 < 0, "sigaction(SIGKILL, handler) returns error");
 
-    int r2 = sigaction(SIGSTOP, &act, (struct sigaction_t*)0);
+    int r2 = sigaction(SIGSTOP, &act, NULL);
     check(r2 < 0, "sigaction(SIGSTOP, handler) returns error");
 }
 
@@ -2783,13 +3026,13 @@ static void test_sigprocmask(void) {
     sigemptyset(&mask);
     sigaddset(&mask, SIGUSR1);
 
-    int r = sigprocmask(0 /*SIG_BLOCK*/, &mask, (sigset_t*)0);
+    int r = sigprocmask(SIG_BLOCK, &mask, (sigset_t*)0);
     check(r == 0, "sigprocmask(SIG_BLOCK) returns 0");
 
     kill(getpid(), SIGUSR1);
     check(g_sig_received == 0, "masked SIGUSR1 not delivered");
 
-    r = sigprocmask(1 /*SIG_UNBLOCK*/, &mask, (sigset_t*)0);
+    r = sigprocmask(SIG_UNBLOCK, &mask, (sigset_t*)0);
     check(r == 0, "sigprocmask(SIG_UNBLOCK) returns 0");
     check(g_sig_received == 1, "SIGUSR1 delivered after unblocking");
 
@@ -2807,14 +3050,18 @@ static void test_sigprocmask_setmask(void) {
     sigfillset(&full);
     sigemptyset(&empty);
 
-    sigprocmask(2 /*SIG_SETMASK*/, &full, &old);
-    check(old == 0, "old mask was empty");
-
-    sigprocmask(2 /*SIG_SETMASK*/, &empty, (sigset_t*)0);
+    sigprocmask(SIG_SETMASK, &full, &old);
+    check(sigset_is_empty(&old), "old mask was empty");
 
     sigset_t cur;
-    sigprocmask(2 /*SIG_SETMASK*/, (sigset_t*)0, &cur);
-    check(cur == 0, "mask is empty again after SIG_SETMASK(empty)");
+    sigprocmask(SIG_SETMASK, NULL, &cur);
+    check(sigismember(&cur, SIGUSR1) && sigismember(&cur, SIGTERM),
+          "SIG_SETMASK(full) is visible in query");
+
+    sigprocmask(SIG_SETMASK, &empty, NULL);
+
+    sigprocmask(SIG_SETMASK, NULL, &cur);
+    check(sigset_is_empty(&cur), "mask is empty again after SIG_SETMASK(empty)");
 }
 
 /* ------------------------------------------------------------------ */
@@ -2830,15 +3077,17 @@ static void test_sigpending(void) {
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGUSR2);
-    sigprocmask(0, &mask, (sigset_t*)0);
+    sigprocmask(SIG_BLOCK, &mask, (sigset_t*)0);
     kill(getpid(), SIGUSR2);
 
     sigset_t pending;
+    sigemptyset(&pending);
     int r = sigpending(&pending);
     check(r == 0,              "sigpending returns 0");
+    check(sigismember(&pending, SIGUSR2) == 1, "SIGUSR2 shows up in sigpending set");
     check(g_sig_received == 0, "signal not yet delivered while masked");
 
-    sigprocmask(1, &mask, (sigset_t*)0);
+    sigprocmask(SIG_UNBLOCK, &mask, (sigset_t*)0);
     check(g_sig_received == 1, "signal delivered after unblocking");
 
     signal(SIGUSR2, SIG_DFL);
@@ -2875,13 +3124,13 @@ static void test_sigterm_default(void) {
     pid_t child = fork();
     if (child == 0) {
         kill(getpid(), SIGTERM);
-        exit(200);  /* must never be reached */
+        _exit(200);  /* must never be reached */
     }
 
     int st = 0;
-    pid_t w = waitpid(child, &st);
+    pid_t w = waitpid(child, &st, 0);
     check(w == child, "waitpid returns child pid");
-    check(WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM, "child did not reach exit(200)");
+    check(WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM, "child did not reach _exit(200)");
 }
 
 /* ------------------------------------------------------------------ */
@@ -2891,24 +3140,25 @@ static void test_sigterm_default(void) {
 static void test_sigkill_uncatchable(void) {
     section("75. SIGKILL — cannot be caught or blocked");
 
-    int r = signal(SIGKILL, sig_noop);
-    check(r < 0, "signal(SIGKILL, handler) returns error");
+    check(signal(SIGKILL, sig_noop) == SIG_ERR, "signal(SIGKILL, handler) returns error");
 
-    sigset_t mask, old;
+    sigset_t mask, cur;
     sigemptyset(&mask);
     sigaddset(&mask, SIGKILL);
-    sigprocmask(0 /*SIG_BLOCK*/, &mask, &old);
-    check(!sigismember(&old, SIGKILL), "SIGKILL not in mask after SIG_BLOCK");
+    sigprocmask(SIG_BLOCK, &mask, NULL);
+    sigprocmask(SIG_SETMASK, NULL, &cur);
+    check(!sigismember(&cur, SIGKILL), "SIGKILL not in mask after SIG_BLOCK");
+    sigprocmask(SIG_UNBLOCK, &mask, NULL);
 
     pid_t child = fork();
     if (child == 0) {
         signal(SIGKILL, sig_noop);  /* must be rejected */
         kill(getpid(), SIGKILL);
-        exit(77);  /* must never be reached */
+        _exit(77);  /* must never be reached */
     }
     int st = 0;
-    waitpid(child, &st);
-    check(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "child killed by SIGKILL (did not reach exit(77))");
+    waitpid(child, &st, 0);
+    check(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "child killed by SIGKILL (did not reach _exit(77))");
 }
 
 /* ------------------------------------------------------------------ */
@@ -2943,14 +3193,11 @@ static void test_sa_mask(void) {
     g_in_handler = 0;
     signal(SIGUSR2, handler_sigusr2_nested);
 
-    struct sigaction_t act;
-    act.sa_handler  = (uint64_t)handler_check_nested;
-    act.sa_flags    = SA_RESTORER;
-    act.sa_restorer = (uint64_t)__sigreturn_trampoline;
-    sigemptyset((sigset_t*)&act.sa_mask);
-    sigaddset((sigset_t*)&act.sa_mask, SIGUSR2);
+    struct sigaction act;
+    set_action(&act, handler_check_nested);
+    sigaddset(&act.sa_mask, SIGUSR2);
 
-    sigaction(SIGUSR1, &act, (struct sigaction_t*)0);
+    sigaction(SIGUSR1, &act, NULL);
     kill(getpid(), SIGUSR1);
 
     check(g_nested_during == 0,
@@ -3009,21 +3256,21 @@ static void test_signal_fork_inherit(void) {
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGUSR1);
-    sigprocmask(0, &mask, (sigset_t*)0);
+    sigprocmask(SIG_BLOCK, &mask, (sigset_t*)0);
     kill(getpid(), SIGUSR1);
 
     pid_t child = fork();
     if (child == 0) {
         g_sig_received = 0;
-        sigprocmask(1, &mask, (sigset_t*)0);
+        sigprocmask(SIG_UNBLOCK, &mask, (sigset_t*)0);
         for (volatile int i = 0; i < 50000; i++);
-        exit(g_sig_received == 0 ? 0 : 1);
+        _exit(g_sig_received == 0 ? 0 : 1);
     }
 
-    sigprocmask(1, &mask, (sigset_t*)0);
+    sigprocmask(SIG_UNBLOCK, &mask, (sigset_t*)0);
 
     int st = 0;
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
     check(WEXITSTATUS(st) == 0, "child did not inherit pending SIGUSR1");
 
     signal(SIGUSR1, SIG_DFL);
@@ -3039,14 +3286,14 @@ static void test_signal_exec_reset(void) {
     pid_t child = fork();
     if (child == 0) {
         signal(SIGUSR1, sig_noop);
-        const char* argv[] = { "/bin/init", 0 };
+        const char* argv[] = { "/bin/kernel_test", REEXEC_ARG, 0 };
         const char* envp[] = { 0 };
-        execve("/bin/init", (char* const*)argv, (char* const*)envp);
-        exit(99);
+        execve("/bin/kernel_test", (char* const*)argv, (char* const*)envp);
+        _exit(99);
     }
     int st = 0;
-    waitpid(child, &st);
-    check(WEXITSTATUS(st) == 0, "execve child exits 0 (/bin/init re-executed)");
+    waitpid(child, &st, 0);
+    check(WEXITSTATUS(st) == 0, "execve child exits 0 (/bin/kernel_test re-executed)");
 }
 
 /* ------------------------------------------------------------------ */
@@ -3059,8 +3306,8 @@ static void test_kill_invalid(void) {
     int r1 = kill(getpid(), -1);
     check(r1 < 0, "kill(self, -1) returns error");
 
-    int r2 = kill(getpid(), NSIG + 1);
-    check(r2 < 0, "kill(self, NSIG+1) returns error");
+    int r2 = kill(getpid(), 65 + 1);   /* > _NSIG */
+    check(r2 < 0, "kill(self, _NSIG+1) returns error");
 
     int r3 = kill(getpid(), 0);
     check(r3 == 0, "kill(self, 0) returns 0 (validity check only)");
@@ -3073,14 +3320,14 @@ static void test_kill_invalid(void) {
 static void test_sigaction_query(void) {
     section("81. sigaction(NULL act) — query current disposition");
 
-    struct sigaction_t installed = { (uint64_t)sig_record, SA_RESTORER,
-                                     (uint64_t)__sigreturn_trampoline, 0 };
-    sigaction(SIGUSR1, &installed, (struct sigaction_t*)0);
+    struct sigaction installed;
+    set_action(&installed, sig_record);
+    sigaction(SIGUSR1, &installed, NULL);
 
-    struct sigaction_t queried;
-    int r = sigaction(SIGUSR1, (struct sigaction_t*)0, &queried);
+    struct sigaction queried;
+    int r = sigaction(SIGUSR1, NULL, &queried);
     check(r == 0, "sigaction(SIGUSR1, NULL, &old) returns 0");
-    check((sighandler_t)queried.sa_handler == sig_record,
+    check(queried.sa_handler == sig_record,
           "queried handler matches installed handler");
 
     signal(SIGUSR1, SIG_DFL);
@@ -3104,10 +3351,10 @@ static void test_sigchld(void) {
     signal(SIGCHLD, handler_sigchld);
 
     pid_t child = fork();
-    if (child == 0) exit(0);
+    if (child == 0) _exit(0);
 
     int st = 0;
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
 
     for (volatile int i = 0; i < 200000; i++);
     check(g_sigchld_count >= 1, "SIGCHLD delivered at least once");
@@ -3138,7 +3385,7 @@ static void test_signal_stress(void) {
     int ok = 1;
     for (int i = 0; i < N; i++) {
         int st = 0;
-        pid_t r = waitpid(pids[i], &st);
+        pid_t r = waitpid(pids[i], &st, 0);
         if (r != pids[i] || !(WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM)) { ok = 0; }
     }
     check(ok, "all children terminated by SIGTERM and reaped");
@@ -3263,9 +3510,9 @@ static void test_getrandom(void) {
 static void test_statx(void) {
     section("87. statx");
 
-    struct statx sx;
+    struct kstatx sx;
 
-    int r = statx(AT_FDCWD, "/readme.txt", 0, STATX_ALL, &sx);
+    int r = sys_statx(AT_FDCWD, "/readme.txt", 0, STATX_ALL, &sx);
     check(r == 0, "statx /readme.txt returns 0");
     check(sx.stx_ino > 0,  "statx stx_ino > 0");
     check(sx.stx_size > 0, "statx stx_size > 0");
@@ -3278,40 +3525,40 @@ static void test_statx(void) {
     uint64_t readme_ino  = sx.stx_ino;
     uint64_t readme_size = sx.stx_size;
 
-    struct statx sx_dir;
-    r = statx(AT_FDCWD, "/", 0, STATX_ALL, &sx_dir);
+    struct kstatx sx_dir;
+    r = sys_statx(AT_FDCWD, "/", 0, STATX_ALL, &sx_dir);
     check(r == 0, "statx / returns 0");
     check((sx_dir.stx_mode & 0xF000) == 0x4000, "statx / mode is directory");
 
     int fd = open("/readme.txt", O_RDONLY);
     check(fd >= 0, "open for statx AT_EMPTY_PATH");
     if (fd >= 0) {
-        struct statx sx2;
-        r = statx(fd, "", AT_EMPTY_PATH, STATX_ALL, &sx2);
+        struct kstatx sx2;
+        r = sys_statx(fd, "", AT_EMPTY_PATH, STATX_ALL, &sx2);
         check(r == 0, "statx AT_EMPTY_PATH on fd returns 0");
         check(sx2.stx_ino == readme_ino,
               "statx AT_EMPTY_PATH ino matches path-based statx");
         close(fd);
     }
 
-    r = statx(AT_FDCWD, "/nonexistent_xyz.txt", 0, STATX_ALL, &sx);
+    r = sys_statx(AT_FDCWD, "/nonexistent_xyz.txt", 0, STATX_ALL, &sx);
     check(r < 0, "statx nonexistent returns error");
 
-    r = statx(AT_FDCWD, "/readme.txt", 0, STATX_ALL, (struct statx*)0);
+    r = sys_statx(AT_FDCWD, "/readme.txt", 0, STATX_ALL, (struct kstatx*)0);
     check(r < 0, "statx NULL buf fails");
 
-    r = statx(AT_FDCWD, "/readme.txt", 0, STATX_ALL, (struct statx*)0x10);
+    r = sys_statx(AT_FDCWD, "/readme.txt", 0, STATX_ALL, (struct kstatx*)0x10);
     check(r < 0, "statx bad buf ptr fails");
 
-    r = statx(AT_FDCWD, (const char*)0, 0, STATX_ALL, &sx);
+    r = sys_statx(AT_FDCWD, (const char*)0, 0, STATX_ALL, &sx);
     check(r < 0, "statx NULL path fails");
 
     fd = open("/readme.txt", O_RDONLY);
     if (fd >= 0) {
         struct stat st;
         fstat(fd, &st);
-        struct statx sx3;
-        statx(fd, "", AT_EMPTY_PATH, STATX_ALL, &sx3);
+        struct kstatx sx3;
+        sys_statx(fd, "", AT_EMPTY_PATH, STATX_ALL, &sx3);
         check(sx3.stx_ino  == st.st_ino,
               "statx ino matches fstat ino");
         check(sx3.stx_size == (uint64_t)st.st_size,
@@ -3327,13 +3574,13 @@ static void test_statx(void) {
 static void test_membarrier(void) {
     section("88. membarrier");
 
-    int r = membarrier(0, 0, 0);
+    int r = membarrier(0, 0);
     check(r >= 0, "membarrier QUERY returns >= 0");
 
-    r = membarrier(1, 0, 0);
+    r = membarrier(1, 0);
     check(r == 0, "membarrier GLOBAL returns 0");
 
-    r = membarrier(999, 0, 0);
+    r = membarrier(999, 0);
     check(r == 0, "membarrier unknown cmd returns 0 (stub)");
 }
 
@@ -3344,16 +3591,14 @@ static void test_membarrier(void) {
 static void test_ioctl(void) {
     section("89. ioctl");
 
-    struct winsize {
-        unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel;
-    } ws;
-    int r = ioctl(STDOUT_FILENO, TIOCGWINSZ, (unsigned long)&ws);
+    struct winsize ws;
+    int r = ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws);
     check(r == 0, "ioctl TIOCGWINSZ on stdout (tty) succeeds");
     check(ws.ws_row > 0 && ws.ws_col > 0, "winsize has sane values");
 
     int fd = open("/readme.txt", O_RDONLY);
     if (fd >= 0) {
-        r = ioctl(fd, TIOCGWINSZ, (unsigned long)&ws);
+        r = ioctl(fd, TIOCGWINSZ, &ws);
         check(r < 0, "ioctl TIOCGWINSZ on regular file fails");
         close(fd);
     }
@@ -3407,7 +3652,7 @@ static void test_pipe(void) {
             close(fds[0]);
             file_write_str(fds[1], "child to parent");
             close(fds[1]);
-            exit(0);
+            _exit(0);
         }
 
         /* Parent closes write end, reads from pipe */
@@ -3417,7 +3662,7 @@ static void test_pipe(void) {
         close(fds[0]);
 
         int st = 0;
-        waitpid(child, &st);
+        waitpid(child, &st, 0);
         check(WEXITSTATUS(st) == 0, "pipe IPC child exited 0");
         check(total == 15 && strcmp(buf, "child to parent") == 0, 
               "parent received correct string from child via pipe");
@@ -3473,7 +3718,7 @@ static void test_pipe(void) {
                 write(fds[1], chunk, 1024);
             }
             close(fds[1]);
-            exit(0);
+            _exit(0);
         }
 
         close(fds[1]);
@@ -3495,7 +3740,7 @@ static void test_pipe(void) {
         close(fds[0]);
 
         int st = 0;
-        waitpid(child, &st);
+        waitpid(child, &st, 0);
         check(total_bytes == 16 * 1024, "large pipe transfer: total bytes match (16KB)");
         check(pattern_ok, "large pipe transfer: data pattern intact");
     }
@@ -3507,18 +3752,18 @@ static void test_wait_wnohang(void) {
     pid_t child = fork();
     if (child == 0) {
         for (volatile long i = 0; i < 5000000L; i++);
-        exit(0);
+        _exit(0);
     }
 
     int status = 0;
-    pid_t r = waitpid3(child, &status, WNOHANG);
+    pid_t r = waitpid(child, &status, WNOHANG);
     check(r == 0, "WNOHANG returns 0 immediately while child alive");
 
-    r = waitpid3(child, &status, 0);
+    r = waitpid(child, &status, 0);
     check(r == child, "blocking waitpid reaps child eventually");
     check(WEXITSTATUS(status) == 0, "child exit status correct");
 
-    r = waitpid3(child, &status, WNOHANG);
+    r = waitpid(child, &status, WNOHANG);
     check(r < 0, "WNOHANG on already-reaped child returns error");
 }
 
@@ -3532,7 +3777,7 @@ static void test_sigstop_sigcont(void) {
     if (child == 0) {
         signal(SIGCONT, handler_sigcont);
         while (!g_cont_seen) sched_yield();
-        exit(55);
+        _exit(55);
     }
 
     for (volatile long i = 0; i < 2000000L; i++);
@@ -3543,7 +3788,7 @@ static void test_sigstop_sigcont(void) {
     kill(child, SIGCONT);
 
     int status = 0;
-    pid_t w = waitpid(child, &status);
+    pid_t w = waitpid(child, &status, 0);
     check(w == child, "child eventually reaped after STOP+CONT");
     check(WEXITSTATUS(status) == 55, "child resumed and exited with correct code after SIGCONT");
 }
@@ -3555,7 +3800,7 @@ static void test_symlink(void) {
     unlink("/symlink_link.txt");
     unlink("/dangling_link");
 
-    int fd = open("/symlink_target.txt", O_RDWR | O_CREAT | O_TRUNC);
+    int fd = open("/symlink_target.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
     check(fd >= 0, "create symlink target file");
     if (fd >= 0) {
         write(fd, "hello via symlink", 17);
@@ -3614,15 +3859,6 @@ static void test_access(void) {
 /*  95. devfs                                                           */
 /* ------------------------------------------------------------------ */
 
-#ifndef S_IFMT
-#define S_IFMT  0170000
-#define S_IFDIR 0040000
-#define S_IFCHR 0020000
-#endif
-#ifndef TIOCGPGRP
-#define TIOCGPGRP 0x540F
-#endif
-
 static void test_devfs(void) {
     section("95. devfs (/dev mount)");
 
@@ -3656,12 +3892,12 @@ static void test_devfs(void) {
     check(fd >= 0, "open /dev");
     if (fd >= 0) {
         char buf[1024];
-        ssize_t n = getdents64(fd, (struct linux_dirent64*)buf, sizeof(buf));
+        ssize_t n = getdents(fd, (struct dirent*)buf, sizeof(buf));
         int count = 0, dot = 0, dotdot = 0, has_null = 0, has_console = 0, has_tty = 0;
         int null_ino_ok = 0;
         ssize_t pos = 0;
         while (pos < n) {
-            struct linux_dirent64* d = (struct linux_dirent64*)(buf + pos);
+            struct dirent* d = (struct dirent*)(buf + pos);
             if (d->d_reclen == 0) break;
             if (strcmp(d->d_name, ".") == 0) dot = 1;
             else if (strcmp(d->d_name, "..") == 0) dotdot = 1;
@@ -3680,7 +3916,7 @@ static void test_devfs(void) {
         check(has_null && has_console && has_tty, "/dev contains null, console, tty");
         check(null_ino_ok, "d_ino of null matches stat st_ino");
 
-        n = getdents64(fd, (struct linux_dirent64*)buf, sizeof(buf));
+        n = getdents(fd, (struct dirent*)buf, sizeof(buf));
         check(n == 0, "second getdents64 on /dev returns EOF");
         close(fd);
     }
@@ -3717,51 +3953,48 @@ static void test_devfs(void) {
     fd = open("/dev/tty", O_RDWR);
     check(fd >= 0, "open /dev/tty");
     if (fd >= 0) {
-        struct winsize {
-            unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel;
-        } ws;
-        r = ioctl(fd, TIOCGWINSZ, (unsigned long)&ws);
+        struct winsize ws;
+        r = ioctl(fd, TIOCGWINSZ, &ws);
         check(r == 0 && ws.ws_col > 0, "ioctl TIOCGWINSZ through /dev/tty");
 
         int pg_stdin = -1, pg_tty = -2;
-        ioctl(STDIN_FILENO, TIOCGPGRP, (unsigned long)&pg_stdin);
-        ioctl(fd, TIOCGPGRP, (unsigned long)&pg_tty);
+        ioctl(STDIN_FILENO, TIOCGPGRP, &pg_stdin);
+        ioctl(fd, TIOCGPGRP, &pg_tty);
         check(pg_stdin == pg_tty, "/dev/tty and stdin share foreground pgid");
         close(fd);
     }
 
     fd = open("/dev/null", O_RDONLY);
     if (fd >= 0) {
-        struct winsize {
-            unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel;
-        } ws;
-        check(ioctl(fd, TIOCGWINSZ, (unsigned long)&ws) < 0, "ioctl TIOCGWINSZ on /dev/null fails");
+        struct winsize ws;
+        check(ioctl(fd, TIOCGWINSZ, &ws) < 0, "ioctl TIOCGWINSZ on /dev/null fails");
         close(fd);
     }
 
     /* cwd across the mount boundary */
     char cwd[64];
     check(chdir("/dev") == 0, "chdir /dev");
-    check(getcwd(cwd, sizeof(cwd)) == 0 && strcmp(cwd, "/dev") == 0, "getcwd is /dev");
+    check(getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, "/dev") == 0, "getcwd is /dev");
     fd = open("null", O_RDONLY);
     check(fd >= 0, "relative open of null inside /dev");
     if (fd >= 0) close(fd);
     check(chdir("..") == 0, "chdir .. from /dev");
-    check(getcwd(cwd, sizeof(cwd)) == 0 && strcmp(cwd, "/") == 0, "getcwd is / again");
+    check(getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, "/") == 0, "getcwd is / again");
     r = stat("readme.txt", &sp);
     check(r == 0 && sp.st_dev == sr.st_dev, "relative lookup after chdir .. hits root fs");
 
     /* devfs is read-only, /dev is busy */
     unlink("/devnull_moved");
-    fd = open("/dev/newfile", O_RDWR | O_CREAT);
+    fd = open("/dev/newfile", O_RDWR | O_CREAT, 0644);
     check(fd < 0, "O_CREAT inside /dev fails");
     if (fd >= 0) close(fd);
     check(mkdir("/dev/sub", 0755) < 0, "mkdir inside /dev fails");
     check(unlink("/dev/null") < 0, "unlink /dev/null fails");
     check(rename("/dev/null", "/devnull_moved") < 0, "rename across mounts fails");
     check(rename("/dev/null", "/dev/zero") < 0, "rename inside devfs fails");
+    errno = 0;
     r = rmdir("/dev");
-    check(r == -16, "rmdir /dev returns EBUSY");
+    check(r == -1 && errno == EBUSY, "rmdir /dev returns EBUSY");
     check(rename("/dev", "/dev_moved") < 0, "rename of mount point fails");
     check(stat("/dev/null", &sn) == 0, "/dev/null still present after failed mutations");
     check(stat("/devnull_moved", &sp) < 0, "nothing leaked onto root fs");
@@ -3770,13 +4003,6 @@ static void test_devfs(void) {
 /* ------------------------------------------------------------------ */
 /*  96. procfs                                                          */
 /* ------------------------------------------------------------------ */
-
-#ifndef S_IFREG
-#define S_IFREG 0100000
-#endif
-#ifndef S_IFLNK
-#define S_IFLNK 0120000
-#endif
 
 static int read_small(const char* path, char* buf, int cap) {
     int fd = open(path, O_RDONLY);
@@ -3834,7 +4060,7 @@ static void test_procfs(void) {
     /* /proc/self */
     char buf[1024];
     char pidstr[16];
-    itoa(getpid(), pidstr, 10);
+    snprintf(pidstr, sizeof(pidstr), "%d", (int)getpid());
     ssize_t n = readlink("/proc/self", buf, sizeof(buf) - 1);
     if (n > 0) buf[n] = '\0';
     check(n > 0 && strcmp(buf, pidstr) == 0, "readlink /proc/self == getpid()");
@@ -3876,10 +4102,10 @@ static void test_procfs(void) {
         int has_self = 0, has_stat = 0, has_meminfo = 0, has_me = 0, sorted = 1;
         long last = 0;
         ssize_t got;
-        while ((got = getdents64(fd, (struct linux_dirent64*)dbuf, sizeof(dbuf))) > 0) {
+        while ((got = getdents(fd, (struct dirent*)dbuf, sizeof(dbuf))) > 0) {
             ssize_t pos = 0;
             while (pos < got) {
-                struct linux_dirent64* d = (struct linux_dirent64*)(dbuf + pos);
+                struct dirent* d = (struct dirent*)(dbuf + pos);
                 if (d->d_reclen == 0) break;
                 if (strcmp(d->d_name, "self") == 0) has_self = 1;
                 else if (strcmp(d->d_name, "stat") == 0) has_stat = 1;
@@ -3905,13 +4131,13 @@ static void test_procfs(void) {
         const char* argv[] = { "sleep", "1", 0 };
         const char* envp[] = { 0 };
         execve("/bin/sleep", (char* const*)argv, (char* const*)envp);
-        exit(127);
+        _exit(127);
     }
     struct timespec ts = { 0, 300 * 1000 * 1000 };
     nanosleep(&ts, 0);
 
     char path[64], cpid[16];
-    itoa(child, cpid, 10);
+    snprintf(cpid, sizeof(cpid), "%d", (int)child);
 
     strcpy(path, "/proc/"); strcat(path, cpid); strcat(path, "/stat");
     r = read_small(path, buf, sizeof(buf));
@@ -3935,7 +4161,7 @@ static void test_procfs(void) {
     check(n > 0 && strcmp(buf, "/bin/sleep") == 0, "child exe is /bin/sleep");
 
     int st = 0;
-    waitpid(child, &st);
+    waitpid(child, &st, 0);
     check(WEXITSTATUS(st) == 0, "child sleep exits 0");
 
     strcpy(path, "/proc/"); strcat(path, cpid);
@@ -3970,37 +4196,640 @@ static void test_procfs(void) {
     chdir("/");
 
     /* read-only */
-    check(open("/proc/newfile", O_RDWR | O_CREAT) < 0, "O_CREAT in /proc fails");
+    check(open("/proc/newfile", O_RDWR | O_CREAT, 0644) < 0, "O_CREAT in /proc fails");
     fd = open("/proc/self/stat", O_RDWR);
     if (fd >= 0) {
         check(write(fd, "x", 1) < 0, "write to /proc/self/stat fails");
         close(fd);
     }
     check(mkdir("/proc/sub", 0755) < 0, "mkdir in /proc fails");
-    check(rmdir("/proc") == -16, "rmdir /proc returns EBUSY");
+    errno = 0;
+    r = rmdir("/proc");
+    check(r == -1 && errno == EBUSY, "rmdir /proc returns EBUSY");
 }
 
+/* ------------------------------------------------------------------ */
+/*  tty helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static volatile int g_tty_sig;
+
+static void handler_tty_sig(int sig) {
+    g_tty_sig = sig;
+}
+
+static void tty_inject(int fd, const char* s) {
+    while (*s) {
+        ioctl(fd, TIOCSTI, s);
+        s++;
+    }
+}
+
+static int tty_pending(int fd) {
+    int n = -1;
+    ioctl(fd, FIONREAD, &n);
+    return n;
+}
+
+static long tty_elapsed_ms(struct timespec* from) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - from->tv_sec) * 1000L + (now.tv_nsec - from->tv_nsec) / 1000000L;
+}
+
+static int tty_open(struct termios* saved) {
+    int fd = open("/dev/tty", O_RDWR);
+    if (fd < 0) return -1;
+
+    struct termios t;
+    tcgetattr(fd, saved);
+    t = *saved;
+    t.c_lflag &= ~ECHO;
+    tcsetattr(fd, TCSAFLUSH, &t);
+    return fd;
+}
+
+static void tty_close(int fd, const struct termios* saved) {
+    tcsetattr(fd, TCSAFLUSH, saved);
+    close(fd);
+}
+
+static void tty_raw(int fd, const struct termios* saved, int vmin, int vtime) {
+    struct termios t = *saved;
+    t.c_lflag &= ~(ECHO | ICANON);
+    t.c_cc[VMIN] = vmin;
+    t.c_cc[VTIME] = vtime;
+    tcsetattr(fd, TCSAFLUSH, &t);
+}
+
+static int tty_run_foreground(int fd, int (*body)(int)) {
+    pid_t shell_pgrp = getpgrp();
+    pid_t child = fork();
+    if (child == 0) {
+        int before = g_fail;
+        if (setpgid(0, 0) != 0) _exit(255);
+        signal(SIGTTOU, SIG_IGN);
+        if (tcsetpgrp(fd, getpgrp()) != 0) _exit(254);
+        signal(SIGTTOU, SIG_DFL);
+
+        body(fd);
+
+        if (tcsetpgrp(fd, shell_pgrp) != 0) _exit(253);
+        _exit(g_fail - before);
+    }
+
+    int status = 0;
+    pid_t w = waitpid(child, &status, 0);
+    if (w != child || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+/* ------------------------------------------------------------------ */
+/*  97. tty termios defaults                                          */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_termios(void) {
+    section("97. tty termios defaults");
+
+    int fd = open("/dev/tty", O_RDWR);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    struct termios saved, t;
+
+    check(isatty(fd), "isatty on /dev/tty");
+    check(tcgetattr(fd, &saved) == 0, "tcgetattr succeeds");
+    check((saved.c_lflag & (ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN)) ==
+          (ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN), "default c_lflag");
+    check((saved.c_iflag & (ICRNL | IXON)) == (ICRNL | IXON), "default c_iflag");
+    check((saved.c_oflag & (OPOST | ONLCR)) == (OPOST | ONLCR), "default c_oflag");
+    check(saved.c_cc[VINTR] == 3 && saved.c_cc[VERASE] == 127 && saved.c_cc[VEOF] == 4 &&
+          saved.c_cc[VKILL] == 21 && saved.c_cc[VWERASE] == 23 && saved.c_cc[VLNEXT] == 22,
+          "default control characters");
+
+    int rf = open("/readme.txt", O_RDONLY);
+    if (rf >= 0) {
+        errno = 0;
+        check(ioctl(rf, TCGETS, &t) == -1 && errno == ENOTTY, "TCGETS on regular file is ENOTTY");
+        check(!isatty(rf), "isatty on regular file is false");
+        close(rf);
+    }
+
+    t = saved;
+    t.c_lflag &= ~ECHO;
+    check(tcsetattr(fd, TCSANOW, &t) == 0, "tcsetattr disables ECHO");
+    check(tcgetattr(fd, &t) == 0 && !(t.c_lflag & ECHO) && (t.c_lflag & ICANON), "tcgetattr returns what was set");
+
+    tty_close(fd, &saved);
+
+    fd = open("/dev/tty", O_RDWR);
+    check(fd >= 0 && tcgetattr(fd, &t) == 0 && t.c_lflag == saved.c_lflag, "terminal settings restored");
+    close(fd);
+}
+/* ------------------------------------------------------------------ */
+/*  98. tty canonical editing                                         */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_canonical(void) {
+    section("98. tty canonical editing");
+
+    struct termios saved;
+    char buf[64];
+    int r;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    tty_inject(fd, "hello\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 6 && memcmp(buf, "hello\n", 6) == 0, "canonical read returns a line, ICRNL maps CR to NL");
+
+    tty_inject(fd, "abx\x7f" "c\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 4 && memcmp(buf, "abc\n", 4) == 0, "VERASE removes the previous character");
+
+    tty_inject(fd, "\x7f\x7f" "ok\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 3 && memcmp(buf, "ok\n", 3) == 0, "VERASE on an empty line does nothing");
+
+    tty_inject(fd, "junk\x15" "ok\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 3 && memcmp(buf, "ok\n", 3) == 0, "VKILL discards the whole line");
+
+    tty_inject(fd, "foo bar\x17" "baz\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 8 && memcmp(buf, "foo baz\n", 8) == 0, "VWERASE removes the previous word");
+
+    tty_inject(fd, "a\x16\x03" "b\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 4 && memcmp(buf, "a\x03" "b\n", 4) == 0, "VLNEXT quotes the next character");
+
+    tty_inject(fd, "hello\r");
+    r = read(fd, buf, 2);
+    check(r == 2 && memcmp(buf, "he", 2) == 0, "short canonical read returns part of the line");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 4 && memcmp(buf, "llo\n", 4) == 0, "rest of the line is read next");
+
+    tty_inject(fd, "a\rb\r");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 2 && memcmp(buf, "a\n", 2) == 0, "canonical read stops at the end of the first line");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 2 && memcmp(buf, "b\n", 2) == 0, "second line is read separately");
+
+    tty_inject(fd, "abc\x04");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 3 && memcmp(buf, "abc", 3) == 0, "VEOF terminates a partial line without a newline");
+    tty_inject(fd, "\x04");
+    check(read(fd, buf, sizeof(buf)) == 0, "VEOF on an empty line reads as end of file");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  99. tty input flags, FIONREAD, TCFLSH                             */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_input_flags(void) {
+    section("99. tty input flags, FIONREAD, TCFLSH");
+
+    struct termios saved, t;
+    char buf[64];
+    int r;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    tty_inject(fd, "abc");
+    check(tty_pending(fd) == 0, "FIONREAD ignores an unterminated line in canonical mode");
+    tty_inject(fd, "\r");
+    check(tty_pending(fd) == 4, "FIONREAD counts a completed line");
+    tcflush(fd, TCIFLUSH);
+    check(tty_pending(fd) == 0, "TCFLSH discards pending input");
+
+    tcgetattr(fd, &t);
+    t.c_iflag &= ~ICRNL;
+    tcsetattr(fd, TCSANOW, &t);
+    tty_inject(fd, "x\r\n");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 3 && memcmp(buf, "x\r\n", 3) == 0, "without ICRNL a CR is ordinary data");
+
+    t.c_iflag |= IGNCR;
+    tcsetattr(fd, TCSANOW, &t);
+    tty_inject(fd, "x\r\n");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 2 && memcmp(buf, "x\n", 2) == 0, "IGNCR drops CR");
+
+    t.c_iflag = saved.c_iflag;
+    tcsetattr(fd, TCSANOW, &t);
+    tty_inject(fd, "xy");
+    t.c_lflag &= ~ICANON;
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    tcsetattr(fd, TCSANOW, &t);
+    check(tty_pending(fd) == 2, "switching to non-canonical makes a partial line readable");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 2 && memcmp(buf, "xy", 2) == 0, "partial line is delivered after the mode switch");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  100. tty non-canonical VMIN / VTIME                               */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_vmin_vtime(void) {
+    section("100. tty non-canonical VMIN / VTIME");
+
+    struct termios saved;
+    struct timespec t0;
+    char buf[64];
+    int r;
+    long ms;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    tty_raw(fd, &saved, 1, 0);
+    tty_inject(fd, "xyz");
+    r = read(fd, buf, 2);
+    check(r == 2, "VMIN=1 read is limited by the buffer size");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 1 && buf[0] == 'z', "VMIN=1 read returns what is available");
+
+    tty_raw(fd, &saved, 3, 0);
+    tty_inject(fd, "ab");
+    check(tty_pending(fd) == 2, "FIONREAD counts bytes in non-canonical mode");
+    tty_inject(fd, "cde");
+    r = read(fd, buf, sizeof(buf));
+    check(r == 5 && memcmp(buf, "abcde", 5) == 0, "VMIN=3 read returns everything available once VMIN is met");
+
+    tty_raw(fd, &saved, 0, 0);
+    check(read(fd, buf, sizeof(buf)) == 0, "VMIN=0 VTIME=0 read returns 0 without data");
+    tty_inject(fd, "q");
+    check(read(fd, buf, sizeof(buf)) == 1 && buf[0] == 'q', "VMIN=0 VTIME=0 read returns available data");
+
+    tty_raw(fd, &saved, 0, 3);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    r = read(fd, buf, sizeof(buf));
+    ms = tty_elapsed_ms(&t0);
+    check(r == 0 && ms >= 250 && ms < 2000, "VMIN=0 VTIME=3 read times out after 300ms");
+    tty_inject(fd, "w");
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    r = read(fd, buf, sizeof(buf));
+    check(r == 1 && tty_elapsed_ms(&t0) < 200, "VMIN=0 VTIME=3 read returns at once when data is there");
+
+    tty_raw(fd, &saved, 5, 3);
+    tty_inject(fd, "ab");
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    r = read(fd, buf, sizeof(buf));
+    ms = tty_elapsed_ms(&t0);
+    check(r == 2 && ms >= 250 && ms < 2000, "VMIN=5 VTIME=3 read returns after the inter-byte timeout");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  101. tty O_NONBLOCK and XON/XOFF                                  */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_nonblock_flow(void) {
+    section("101. tty O_NONBLOCK and XON/XOFF");
+
+    struct termios saved, t;
+    char buf[64];
+    int r;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    tty_raw(fd, &saved, 1, 0);
+    int flags = fcntl(fd, F_GETFL);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    errno = 0;
+    check(read(fd, buf, sizeof(buf)) == -1 && errno == EAGAIN, "O_NONBLOCK read without data is EAGAIN");
+    tty_inject(fd, "n");
+    check(read(fd, buf, sizeof(buf)) == 1, "O_NONBLOCK read with data succeeds");
+
+    tty_inject(fd, "\x13");
+    errno = 0;
+    r = write(fd, "", 0);
+    int stopped_errno = errno;
+    tty_inject(fd, "\x11");
+    check(r == -1 && stopped_errno == EAGAIN, "VSTOP stops output");
+    check(write(fd, "", 0) == 0, "VSTART resumes output");
+
+    tcgetattr(fd, &t);
+    t.c_iflag &= ~IXON;
+    tcsetattr(fd, TCSANOW, &t);
+    tty_inject(fd, "\x13");
+    check(write(fd, "", 0) == 0 && tty_pending(fd) == 1, "without IXON VSTOP is ordinary input");
+
+    fcntl(fd, F_SETFL, flags);
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  102. tty signal characters                                        */
+/* ------------------------------------------------------------------ */
+
+static int tty_signal_body(int fd) {
+    struct termios saved, t;
+    struct sigaction sa;
+    char buf[64];
+    int r;
+
+    tcgetattr(fd, &saved);
+    tty_raw(fd, &saved, 1, 0);
+    tcgetattr(fd, &t);
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler_tty_sig;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGQUIT, &sa, NULL);
+    sigaction(SIGTSTP, &sa, NULL);
+
+    g_tty_sig = 0;
+    tty_inject(fd, "\x03");
+    check(g_tty_sig == SIGINT, "VINTR sends SIGINT to the foreground group");
+    g_tty_sig = 0;
+    tty_inject(fd, "\x1c");
+    check(g_tty_sig == SIGQUIT, "VQUIT sends SIGQUIT");
+    g_tty_sig = 0;
+    tty_inject(fd, "\x1a");
+    check(g_tty_sig == SIGTSTP, "VSUSP sends SIGTSTP");
+
+    tty_inject(fd, "abc\x03");
+    check(tty_pending(fd) == 0, "signal characters flush pending input");
+
+    t.c_lflag |= NOFLSH;
+    tcsetattr(fd, TCSANOW, &t);
+    tty_inject(fd, "abc\x03");
+    check(tty_pending(fd) == 3, "NOFLSH keeps pending input");
+    tcflush(fd, TCIFLUSH);
+
+    t.c_lflag &= ~(ISIG | NOFLSH);
+    tcsetattr(fd, TCSANOW, &t);
+    g_tty_sig = 0;
+    tty_inject(fd, "\x03");
+    r = read(fd, buf, sizeof(buf));
+    check(g_tty_sig == 0 && r == 1 && buf[0] == 3, "without ISIG the INTR character is ordinary input");
+
+    tcsetattr(fd, TCSAFLUSH, &saved);
+    return 0;
+}
+
+static void test_tty_signal_chars(void) {
+    section("102. tty signal characters");
+
+    struct termios saved;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    pid_t shell_pgrp = getpgrp();
+    check(tty_run_foreground(fd, tty_signal_body) == 0, "signal character checks in a foreground group");
+    check(tcgetpgrp(fd) == shell_pgrp, "terminal handed back to the original group");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  103. tty window size                                              */
+/* ------------------------------------------------------------------ */
+
+static int tty_winsize_body(int fd) {
+    struct sigaction sa;
+    struct winsize ws, old;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler_tty_sig;
+    sigaction(SIGWINCH, &sa, NULL);
+
+    check(ioctl(fd, TIOCGWINSZ, &old) == 0 && old.ws_row == 24 && old.ws_col == 80, "default window size is 24x80");
+    ws = old;
+    ws.ws_row = 40;
+    ws.ws_col = 132;
+    g_tty_sig = 0;
+    check(ioctl(fd, TIOCSWINSZ, &ws) == 0, "TIOCSWINSZ succeeds");
+    check(g_tty_sig == SIGWINCH, "a size change sends SIGWINCH");
+    memset(&ws, 0, sizeof(ws));
+    check(ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_row == 40 && ws.ws_col == 132, "TIOCGWINSZ returns the new size");
+    g_tty_sig = 0;
+    ioctl(fd, TIOCSWINSZ, &ws);
+    check(g_tty_sig == 0, "an unchanged size sends no signal");
+    ioctl(fd, TIOCSWINSZ, &old);
+    return 0;
+}
+
+static void test_tty_winsize(void) {
+    section("103. tty window size");
+
+    struct termios saved;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    check(tty_run_foreground(fd, tty_winsize_body) == 0, "window size checks in a foreground group");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  104. tty background job control                                   */
+/* ------------------------------------------------------------------ */
+
+static int tty_background_child(int fd) {
+    int mask = 0;
+    char c;
+    struct termios t;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler_tty_sig;
+
+    if (setpgid(0, 0) != 0) return 0;
+
+    signal(SIGTTIN, SIG_IGN);
+    errno = 0;
+    if (read(fd, &c, 1) == -1 && errno == EIO) mask |= 1;
+
+    sigaction(SIGTTIN, &sa, NULL);
+    g_tty_sig = 0;
+    errno = 0;
+    if (read(fd, &c, 1) == -1 && errno == EINTR && g_tty_sig == SIGTTIN) mask |= 2;
+
+    signal(SIGTTOU, SIG_IGN);
+    if (write(fd, "\0", 1) == 1) mask |= 4;
+
+    sigaction(SIGTTOU, &sa, NULL);
+    g_tty_sig = 0;
+    errno = 0;
+    if (write(fd, "\0", 1) == -1 && errno == EINTR && g_tty_sig == SIGTTOU) mask |= 8;
+
+    tcgetattr(fd, &t);
+    g_tty_sig = 0;
+    errno = 0;
+    if (tcsetattr(fd, TCSANOW, &t) == -1 && errno == EINTR && g_tty_sig == SIGTTOU) mask |= 16;
+
+    signal(SIGTTOU, SIG_IGN);
+    if (tcsetattr(fd, TCSANOW, &t) == 0) mask |= 32;
+
+    if (tcsetpgrp(fd, getpgrp()) == 0) mask |= 64;
+    if (tcgetpgrp(fd) == getpgrp()) mask |= 128;
+
+    return mask;
+}
+
+static void test_tty_background(void) {
+    section("104. tty background job control");
+
+    struct termios saved, t;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    pid_t shell_pgrp = getpgrp();
+    t = saved;
+    t.c_lflag &= ~ECHO;
+    t.c_lflag |= TOSTOP;
+    tcsetattr(fd, TCSAFLUSH, &t);
+
+    signal(SIGTTOU, SIG_IGN);
+    pid_t child = fork();
+    if (child == 0) _exit(tty_background_child(fd));
+    int status = 0;
+    pid_t w = waitpid(child, &status, 0);
+    check(w == child && WIFEXITED(status), "background child ran to completion");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 1), "background read with SIGTTIN ignored is EIO");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 2), "background read with SIGTTIN caught is EINTR");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 4), "background write with SIGTTOU ignored succeeds under TOSTOP");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 8), "background write with SIGTTOU caught is EINTR under TOSTOP");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 16), "background tcsetattr with SIGTTOU caught is EINTR");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 32), "background tcsetattr with SIGTTOU ignored succeeds");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 64), "background tcsetpgrp with SIGTTOU ignored succeeds");
+    check(WIFEXITED(status) && (WEXITSTATUS(status) & 128), "tcgetpgrp returns the group set by tcsetpgrp");
+    check(tcgetpgrp(fd) == child, "terminal now belongs to the child's group");
+
+    check(tcsetpgrp(fd, shell_pgrp) == 0, "shell-style tcsetpgrp takes the terminal back");
+    signal(SIGTTOU, SIG_DFL);
+    check(tcgetpgrp(fd) == shell_pgrp, "foreground group is ours again");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  105. tty sessions and controlling terminal                        */
+/* ------------------------------------------------------------------ */
+
+static int tty_session_child(int fd) {
+    int mask = 0;
+    int value;
+    char c;
+    struct termios t;
+
+    if (setsid() < 0) return 0;
+
+    errno = 0;
+    if (ioctl(fd, TIOCGPGRP, &value) == -1 && errno == ENOTTY) mask |= 1;
+    errno = 0;
+    if (ioctl(fd, TIOCGSID, &value) == -1 && errno == ENOTTY) mask |= 2;
+    errno = 0;
+    if (ioctl(fd, TIOCSCTTY, 0) == -1 && errno == EPERM) mask |= 4;
+
+    tcgetattr(fd, &t);
+    t.c_lflag &= ~ICANON;
+    t.c_cc[VMIN] = 0;
+    t.c_cc[VTIME] = 0;
+    if (tcsetattr(fd, TCSANOW, &t) == 0) mask |= 8;
+    if (read(fd, &c, 1) == 0) mask |= 16;
+
+    return mask;
+}
+
+static void test_tty_session(void) {
+    section("105. tty sessions and controlling terminal");
+
+    struct termios saved;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    pid_t child = fork();
+    if (child == 0) _exit(tty_session_child(fd));
+    int status = 0;
+    pid_t w = waitpid(child, &status, 0);
+    check(w == child && WIFEXITED(status) && WEXITSTATUS(status) == 31, "new session has no controlling terminal");
+    tcsetattr(fd, TCSAFLUSH, &saved);
+
+    int sid = -1;
+    check(ioctl(fd, TIOCGSID, &sid) == 0 && sid > 0, "TIOCGSID returns the session of the terminal");
+
+    errno = 0;
+    check(ioctl(fd, TIOCSCTTY, 0) == -1 && errno == EPERM, "TIOCSCTTY by a non session leader is EPERM");
+    errno = 0;
+    check(tcsetpgrp(fd, 0) == -1 && errno == EINVAL, "tcsetpgrp with pgrp 0 is EINVAL");
+    errno = 0;
+    check(tcsetpgrp(fd, 99999) == -1 && errno == EPERM, "tcsetpgrp to a group outside the session is EPERM");
+
+    tty_close(fd, &saved);
+}
+/* ------------------------------------------------------------------ */
+/*  106. tty interrupted reads                                        */
+/* ------------------------------------------------------------------ */
+
+static void test_tty_interrupted_read(void) {
+    section("106. tty interrupted reads");
+
+    struct termios saved;
+    struct sigaction sa;
+    char buf[64];
+    int r;
+    int fd = tty_open(&saved);
+    check(fd >= 0, "open /dev/tty");
+    if (fd < 0) return;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler_tty_sig;
+    sigaction(SIGUSR1, &sa, NULL);
+
+    pid_t child = fork();
+    if (child == 0) {
+        struct timespec ts = { 0, 200 * 1000000L };
+        nanosleep(&ts, NULL);
+        kill(getppid(), SIGUSR1);
+        _exit(0);
+    }
+    g_tty_sig = 0;
+    errno = 0;
+    r = read(fd, buf, sizeof(buf));
+    check(r == -1 && errno == EINTR && g_tty_sig == SIGUSR1, "a signal interrupts a blocked canonical read");
+    waitpid(child, NULL, 0);
+
+    tty_raw(fd, &saved, 1, 0);
+    child = fork();
+    if (child == 0) {
+        struct timespec ts = { 0, 200 * 1000000L };
+        nanosleep(&ts, NULL);
+        kill(getppid(), SIGUSR1);
+        _exit(0);
+    }
+    g_tty_sig = 0;
+    errno = 0;
+    r = read(fd, buf, sizeof(buf));
+    check(r == -1 && errno == EINTR && g_tty_sig == SIGUSR1, "a signal interrupts a blocked non-canonical read");
+    waitpid(child, NULL, 0);
+
+    signal(SIGUSR1, SIG_DFL);
+    tty_close(fd, &saved);
+}
 /* ------------------------------------------------------------------ */
 /*  main                                                                */
 /* ------------------------------------------------------------------ */
 
-void _start() {
-/*
-    const char* argv[] = { "/bin/hello_musl", "arg 1", "arg 2", 0 };
-    const char* envp[] = { 0 };
-    printf("entering hello_musl\n");
-    execve("/bin/hello_musl", (char* const*)argv, (char* const*)envp);
+int main(int argc, char** argv) {
+    /* unbuffered stdout: output order matches the old raw-write printf,
+       and nothing buffered gets duplicated across fork() */
+    setvbuf(stdout, NULL, _IONBF, 0);
 
-    write(1, "execve failed\n", 14);
-    exit(1);
-*/
+    /* re-executed by the execve tests */
+    if (argc > 1 && strcmp(argv[1], REEXEC_ARG) == 0) {
+        printf("Re-execed init (pid=%d), exiting 0\n", (int)getpid());
+        return 0;
+    }
+
     printf("\n*** KERNEL STRESS TEST SUITE ***\n");
     printf("    pid=%d\n", getpid());
-
-    if (getpid() > 1) {
-        printf("Re-execed init, exiting 0\n");
-        exit(0);
-    }
 
     test_identity();
     test_set_tid_address();
@@ -4098,7 +4927,17 @@ void _start() {
     test_access();
     test_devfs();
     test_procfs();
+    test_tty_termios();
+    test_tty_canonical();
+    test_tty_input_flags();
+    test_tty_vmin_vtime();
+    test_tty_nonblock_flow();
+    test_tty_signal_chars();
+    test_tty_winsize();
+    test_tty_background();
+    test_tty_session();
+    test_tty_interrupted_read();
 
     print_summary();
-    exit(0);
+    return 0;
 }

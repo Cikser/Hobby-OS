@@ -4,6 +4,7 @@
 #include "../../fs/file.h"
 #include "../../fs/vfs.h"
 #include "../../mm/mem.h"
+#include "../../hw/riscv.h"
 
 bool ElfLoader::validateHeader(const Elf64Header& hdr) {
     if (hdr.e_ident[0] != ELF_MAG0 || hdr.e_ident[1] != ELF_MAG1 ||
@@ -103,6 +104,7 @@ ElfLoadInfo* ElfLoader::load(const char* path, PMT* pmt, SegmentTable* segTable)
         }
     }
     file->close();
+    RiscV::fenceI();
     if (outInfo->phdr_va == 0) {
         outInfo->phdr_va = MemoryLayout::pageRoundDown(header.e_entry) + header.e_phoff;
     }

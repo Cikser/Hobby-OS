@@ -3,6 +3,7 @@
 #include "../../hw/memlayout.h"
 #include "../../mm/mem.h"
 #include "../../proc/process/process.h"
+#include "../../hw/riscv.h"
 
 KMemCache<MmapRegion>* MmapRegion::s_cache = nullptr;
 KMemCache<Mmap>* Mmap::s_cache = nullptr;
@@ -63,6 +64,7 @@ uint64_t Mmap::map(uint64_t hint, uint64_t length,
             unmapPhysical(va, va + roundedLen);
             return MMAP_FAILED;
         }
+        if (prot & MMAP_PROT_EXEC) RiscV::fenceI();
     }
 
     auto r = new MmapRegion();

@@ -5169,6 +5169,80 @@ static void test_chmod(void) {
     rmdir(dir);
 }
 
+/* ------------------------------------------------------------------ */
+/*  111. riscv_flush_icache and executable mappings                     */
+/* ------------------------------------------------------------------ */
+
+static void jit_emit(uint32_t* code, uint32_t value) {
+    code[0] = 0x00000513u | (value << 20);
+    code[1] = 0x00008067u;
+}
+
+static int jit_call(void* code) {
+    return ((int (*)(void))code)();
+}
+
+static long flush_icache(void* start, void* end, unsigned long flags) {
+    return syscall(SYS_riscv_flush_icache, start, end, flags);
+}
+
+static void test_flush_icache(void) {
+    section("111. riscv_flush_icache and executable mappings");
+
+    uint32_t* code = (uint32_t*)mmap((void*)0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(code != MAP_FAILED, "mmap a read/write/execute page");
+    if (code == MAP_FAILED) return;
+
+    jit_emit(code, 42);
+    check(flush_icache(code, code + 2, 0) == 0, "riscv_flush_icache(start, end, 0) returns 0");
+    check(jit_call(code) == 42, "freshly written code runs");
+
+    jit_emit(code, 7);
+    check(flush_icache(code, code + 2, 1) == 0, "riscv_flush_icache with the local flag returns 0");
+    check(jit_call(code) == 7, "rewritten code runs the new instructions");
+
+    check(flush_icache(NULL, NULL, 0) == 0, "the address range is not validated");
+
+    errno = 0;
+    check(flush_icache(code, code + 2, 2) == -1 && errno == EINVAL, "an unknown flag is EINVAL");
+    errno = 0;
+    check(flush_icache(code, code + 2, ~0UL) == -1 && errno == EINVAL, "all flag bits set is EINVAL");
+
+    jit_emit(code, 9);
+    __builtin___clear_cache((char*)code, (char*)(code + 2));
+    check(jit_call(code) == 9, "__builtin___clear_cache leaves the code runnable");
+
+    pid_t child = fork();
+    if (child == 0) {
+        int a = jit_call(code);
+        jit_emit(code, 5);
+        flush_icache(code, code + 2, 0);
+        int b = jit_call(code);
+        _exit(a == 9 && b == 5 ? 0 : 1);
+    }
+    int st = 0;
+    waitpid(child, &st, 0);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child runs inherited code and rewrites its own copy");
+    check(jit_call(code) == 9, "parent code is unaffected by the child rewrite");
+    munmap(code, 4096);
+
+    uint32_t* rw = (uint32_t*)mmap((void*)0, 4096, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(rw != MAP_FAILED, "mmap a read/write page");
+    if (rw == MAP_FAILED) return;
+    jit_emit(rw, 99);
+    check(mprotect(rw, 4096, PROT_READ | PROT_EXEC) == 0, "mprotect to read/execute");
+    check(flush_icache(rw, rw + 2, 0) == 0, "flush after mprotect");
+    check(jit_call(rw) == 99, "code runs after mprotect to read/execute");
+    check(mprotect(rw, 4096, PROT_READ | PROT_WRITE) == 0, "mprotect back to read/write");
+    jit_emit(rw, 11);
+    check(mprotect(rw, 4096, PROT_READ | PROT_EXEC) == 0, "mprotect to read/execute again");
+    flush_icache(rw, rw + 2, 0);
+    check(jit_call(rw) == 11, "code runs after the second mprotect cycle");
+    munmap(rw, 4096);
+}
+
 int main(int argc, char** argv) {
     /* unbuffered stdout: output order matches the old raw-write printf,
        and nothing buffered gets duplicated across fork() */
@@ -5293,6 +5367,7 @@ int main(int argc, char** argv) {
     test_mremap_fixed();
     test_mremap_interactions();
     test_chmod();
+    test_flush_icache();
 
     print_summary();
     return 0;

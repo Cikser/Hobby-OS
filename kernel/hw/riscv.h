@@ -10,6 +10,7 @@ class RiscV{
 public:
     static void loadSatp(uint64_t pmtAddress);
     static void flushTLB();
+    static void fenceI();
     static void w_sstatus(uint64_t value);
     static uint64_t r_sstatus();
     static void w_stvec(uint64_t value);
@@ -83,6 +84,10 @@ inline bool RiscV::fpDirty(){
 
 inline void RiscV::fpMarkClean(){
     w_sstatus((r_sstatus() & ~(uint64_t)SSTATUS_FS) | SSTATUS_FS_CLEAN);
+}
+
+inline void RiscV::fenceI(){
+    __asm__ volatile("fence.i" ::: "memory");
 }
 
 inline void RiscV::flushTLB(){

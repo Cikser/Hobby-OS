@@ -17,6 +17,7 @@ static constexpr int LINUX_EFAULT = 14;
 static constexpr int LINUX_ENOENT = 2;
 static constexpr int LINUX_EBADF = 9;
 static constexpr int LINUX_EBUSY = 16;
+static constexpr int LINUX_EINVAL = 22;
 
 void SyscallHandler::handle(TrapFrame* tf) {
     switch (tf->a7) {
@@ -34,6 +35,7 @@ void SyscallHandler::handle(TrapFrame* tf) {
     case SYS_MUNMAP: tf->a0 = sys_munmap(tf); break;
     case SYS_MPROTECT: tf->a0 = sys_mprotect(tf); break;
     case SYS_MREMAP: tf->a0 = sys_mremap(tf); break;
+    case SYS_RISCV_FLUSH_ICACHE: tf->a0 = sys_riscv_flush_icache(tf); break;
     case SYS_GETCWD: tf->a0 = sys_getcwd(tf); break;
     case SYS_CHDIR: tf->a0 = sys_chdir(tf); break;
     case SYS_FCHMOD: tf->a0 = sys_fchmod(tf); break;
@@ -412,6 +414,15 @@ uint64_t SyscallHandler::sys_mremap(TrapFrame* tf) {
     auto flags = (uint32_t)tf->a3;
     uint64_t newAddr = tf->a4;
     return PCB::runningProcess()->mremap(oldAddr, oldLength, newLength, flags, newAddr);
+}
+
+uint64_t SyscallHandler::sys_riscv_flush_icache(TrapFrame* tf) {
+    static constexpr uint64_t FLUSH_ICACHE_LOCAL = 1;
+
+    if (tf->a2 & ~FLUSH_ICACHE_LOCAL) return (uint64_t)-LINUX_EINVAL;
+
+    RiscV::fenceI();
+    return 0;
 }
 
 uint64_t SyscallHandler::sys_getcwd(TrapFrame* tf) {

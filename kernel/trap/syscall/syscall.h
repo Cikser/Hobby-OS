@@ -72,6 +72,7 @@ enum Syscall {
     SYS_MMAP = 222,
     SYS_MPROTECT = 226,
     SYS_MADVISE = 233,
+    SYS_RISCV_FLUSH_ICACHE = 259,
     SYS_WAIT4 = 260,
     SYS_PRLIMIT64 = 261,
     SYS_RENAMEAT2 = 276,
@@ -100,6 +101,7 @@ private:
     static uint64_t sys_munmap(TrapFrame* tf);
     static uint64_t sys_mprotect(TrapFrame* tf);
     static uint64_t sys_mremap(TrapFrame* tf);
+    static uint64_t sys_riscv_flush_icache(TrapFrame* tf);
     static uint64_t sys_getcwd(TrapFrame* tf);
     static uint64_t sys_chdir(TrapFrame* tf);
     static uint64_t sys_fchmod(TrapFrame* tf);
